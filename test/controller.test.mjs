@@ -10,17 +10,50 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const mockPi = path.join(here, "mock-pi.mjs");
 
 /**
- * Stage a fake Windows managed install: pi.cmd + pi-launcher.js.
- * The launcher injects the scenario argv and loads the mock over ESM import.
+ * 造一个假的 pi 安装目录，供 Controller 真的去 spawn 一个子进程。
+ *
+ * 【为什么要按平台分支 —— 这是 CI 在 macOS/Linux 上失败、本地却一直绿的根因】
+ * `locator.toLaunch()` 对「配置的 piPath」的解释是平台相关的：
+ *   - win32：若同目录存在 `pi-launcher.js`，就用 `node pi-launcher.js` 启动它
+ *            （这样能绕开 cmd.exe 对参数引号的重写）；
+ *   - 其它平台：把配置的这个文件**直接当成可执行文件 spawn**，不解析 .cmd。
+ * 因此：Windows 上摆一个 `pi.cmd` 是能跑的（宿主顺着 launcher 分支走），
+ * 但在 macOS/Linux 上摆同样的 `pi.cmd`，spawn 会立即 ENOENT/EACCES，
+ * Controller.start() 十几毫秒就掉进 error 状态，
+ * 后面所有依赖子进程通信的用例就全变成 `waitFor timeout`。
+ *
+ * 修法：Unix 上改放一个带 shebang、有可执行位的 `pi` 脚本。
+ * 两条路径注入给 mock 的语义完全一致（场景名插到 argv[2]），
+ * 所以下面的断言不需要按平台分叉。
+ *
+ * @param scenario 传给 mock-pi 的场景名（normal / permission / ...）
+ * @param cfg      覆盖默认控制器配置（只覆盖传入的键）
+ * @returns `{ deps, posted, uiRequests, dir }`；dir 是临时目录，测试里可用于断言
  */
 function harness(scenario = "normal", cfg = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ctrl-"));
-  const launcher = path.join(dir, "pi-launcher.js");
-  fs.writeFileSync(
-    launcher,
-    `process.argv.splice(2, 0, ${JSON.stringify(scenario)});\nimport(${JSON.stringify(pathToFileURL(mockPi).href)});\n`,
-  );
-  fs.writeFileSync(path.join(dir, "pi.cmd"), "@node \"%~dp0pi-launcher.js\" %*\n");
+
+  // 启动引导的公共部分：把场景名插到参数第 2 位，再动态 import mock。
+  // 用**动态** import 而不是 require —— mock-pi.mjs 是 ESM，
+  // 而这段引导代码在 Windows 分支里是无 type 标记的 .js（按 CJS 执行），
+  // 动态 import() 在 CJS 里同样合法。
+  const boot = `process.argv.splice(2, 0, ${JSON.stringify(scenario)});\nimport(${JSON.stringify(pathToFileURL(mockPi).href)});\n`;
+
+  let piPath;
+  if (process.platform === "win32") {
+    // 还原 Windows 托管安装的真实布局：pi.cmd + 同级的 pi-launcher.js。
+    // 宿主会命中 toLaunch() 的 launcher 分支，用 `node pi-launcher.js` 启动。
+    fs.writeFileSync(path.join(dir, "pi-launcher.js"), boot);
+    piPath = path.join(dir, "pi.cmd");
+    fs.writeFileSync(piPath, "@node \"%~dp0pi-launcher.js\" %*\n");
+  } else {
+    // POSIX：宿主会直接 exec 这个文件，所以它必须能独立运行 ——
+    // 加 shebang（由 /usr/bin/env 在 PATH 里找 node）、内容复用同一份 boot、
+    // 再补可执行位（少了 chmodSync 会报 EACCES）。
+    piPath = path.join(dir, "pi");
+    fs.writeFileSync(piPath, `#!/usr/bin/env node\n${boot}`);
+    fs.chmodSync(piPath, 0o755);
+  }
 
   const posted = [];
   const uiRequests = [];
@@ -57,7 +90,9 @@ function harness(scenario = "normal", cfg = {}) {
       }
     },
     getConfig: () => ({
-      piPath: path.join(dir, "pi.cmd"),
+      // 按平台生成的可执行入口（win32 是 pi.cmd，其它平台是可执行的 pi），
+      // 具体原因见 harness() 顶部的注释。
+      piPath,
       continueSession: false,
       autoAttachContext: true,
       autoCompaction: true,
