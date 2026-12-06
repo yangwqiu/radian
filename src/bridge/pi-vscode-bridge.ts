@@ -93,12 +93,43 @@ function firstWord(command: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
-/** N11: resolve symlinks so an in-workspace link to ~/.ssh is not "inside". */
+/** N11: resolve symlinks so an in-workspace link to ~/.ssh is not "inside".
+ *
+ * 【为什么这个函数必须递归，而不能写成 `try { realpath } catch { return p }`】
+ * `fs.realpathSync.native()` 返回的是磁盘上的**规范形式**（长名 + 真实大小写 + 链接展开）；
+ * 而 catch 分支若原样返回入参，就会让「同一棵树上的两条路径」得到两种写法：
+ *   - 已存在的目录（cwd）→ 没规范化，保持短名/小写
+ *   - 不存在的目标文件 → 走 realpath 失败分支，保持原样
+ * 一旦 cwd 本身不是规范形式，`insideWorkspace()` / `sensitivePath()` 里的
+ * `startsWith` 和 `path.relative` 就全部失效 —— 工作区内的文件被当成外部路径，
+ * 每个 write/edit/read 都无意义地弹确认框。
+ *
+ * 实测触发条件（CI 的 Windows runner 上 100% 命中）：
+ *   os.tmpdir() → `C:\Users\RUNNER~1\AppData\Local\Temp`      （8.3 短名）
+ *   base        → `C:\Users\runneradmin\AppData\Local\Temp`   （realpath 展开了长名）
+ *   resolved    → `C:\Users\RUNNER~1\AppData\Local\Temp\a.txt`（文件不存在，原样保留短名）
+ *   → startsWith 恒为 false，permissions 的 7 个用例集体失败（实际 3 !== 2 之类）。
+ * 大小写不同、符号链接、subst 盘符等写法不一致的 cwd 同样会中招。
+ *
+ * 修法：目标不存在时，就**逐级向上**找最近一个真实存在的祖先做 realpath，
+ * 再把那几段缺失的后缀接回去。这样存在与不存在的路径最终落在同一种规范形态上，
+ * 后面的字符串比较才有意义。
+ *
+ * @param p 任意路径（调用方传的都是绝对路径）
+ * @returns 规范化的绝对路径；连根都不存在时返回 resolve 后的字面量
+ */
 function realOrLexical(p: string): string {
+  const abs = path.resolve(p);
   try {
-    return fs.realpathSync.native(p);
+    return fs.realpathSync.native(abs);
   } catch {
-    return p;
+    const parent = path.dirname(abs);
+    // 已到根（C:\ 或 /）：再往上没有意义了，原样返回以免无限递归。
+    // 这里保留 abs 而不是 p，至少保证返回绝对路径形态。
+    if (parent === abs) return abs;
+    // 递归解析父级，再把当前这一段（可能是文件名，也可能是尚不存在的目录）拼回去。
+    // 递归深度 = 路径层数，正常不超过几十，且每层只会消耗一次 realpath 失败的开销。
+    return path.join(realOrLexical(parent), path.basename(abs));
   }
 }
 
