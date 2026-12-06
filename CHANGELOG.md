@@ -30,6 +30,9 @@ full chat panel inside VS Code.
 - Every decision is a centred modal that blocks the run: `1`/`2`/`3`, arrows, Enter, Esc, and Tab
   stays inside the dialog.
 - Full-auto mode requires an explicit confirmation before it can be enabled.
+- Workspace containment recognises paths written with 8.3 short names (`RUNNER~1`), different
+  letter casing, symlinks or subst drives. Opening a folder through a non-canonical path no longer
+  makes every write/edit/read look like a request outside the workspace.
 
 ### Sessions
 - One conversation per editor tab, each with its own `pi` process. Tabs survive a restart and every
