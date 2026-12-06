@@ -1,0 +1,672 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { buildLaunchArgs, Controller } from "./build/rpc.cjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const mockPi = path.join(here, "mock-pi.mjs");
+
+/**
+ * Stage a fake Windows managed install: pi.cmd + pi-launcher.js.
+ * The launcher injects the scenario argv and loads the mock over ESM import.
+ */
+function harness(scenario = "normal", cfg = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ctrl-"));
+  const launcher = path.join(dir, "pi-launcher.js");
+  fs.writeFileSync(
+    launcher,
+    `process.argv.splice(2, 0, ${JSON.stringify(scenario)});\nimport(${JSON.stringify(pathToFileURL(mockPi).href)});\n`,
+  );
+  fs.writeFileSync(path.join(dir, "pi.cmd"), "@node \"%~dp0pi-launcher.js\" %*\n");
+
+  const posted = [];
+  const uiRequests = [];
+  const deps = {
+    cwd: dir,
+    bridgePath: path.join(dir, "bridge.ts"),
+    post: (m) => posted.push(m),
+    log: () => {},
+    diff: {
+      snapshot: async () => {},
+      originalFor: () => null,
+      pathFor: () => undefined,
+      setProposed: () => {},
+      dropProposed: () => {},
+      hasProposed: () => false,
+      hasSnapshot: () => true,
+      restore: async () => true,
+      versionsFor: () => [],
+      openReview: async () => {},
+      closeReview: async () => {},
+      addChanged: () => {},
+      resetRun: () => {},
+      changedRelPaths: () => ["a.txt"],
+    },
+    // Mimic the Permissions wiring (host/permissions.ts posts the card; the
+    // controller only forwards). Permissions itself is vscode glue, tested in IDE.
+    onUiRequest: (r) => {
+      uiRequests.push(r);
+      if (r.method === "confirm") {
+        posted.push({
+          type: "permissionRequest",
+          request: { id: r.id, title: r.title, message: r.message, timeoutMs: r.timeout },
+        });
+      }
+    },
+    getConfig: () => ({
+      piPath: path.join(dir, "pi.cmd"),
+      continueSession: false,
+      autoAttachContext: true,
+      autoCompaction: true,
+      autoRetry: true,
+      steeringMode: "one-at-a-time",
+      autoRestart: false,
+      autoTitle: false,
+      ...cfg,
+    }),
+    onStateChange: () => {},
+  };
+  return { deps, posted, uiRequests, dir };
+}
+
+function waitFor(cond, timeoutMs = 8000) {
+  return new Promise((resolve, reject) => {
+    const started = Date.now();
+    const tick = () => {
+      if (cond()) return resolve();
+      if (Date.now() - started > timeoutMs) return reject(new Error("waitFor timeout"));
+      setTimeout(tick, 10);
+    };
+    tick();
+  });
+}
+
+test("controller: start → idle, stats and history posted", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  assert.equal(c.state, "idle");
+  assert.equal(c.model, "Test Model");
+  assert.ok(posted.some((m) => m.type === "stats" && m.tokens === 100));
+  assert.ok(posted.some((m) => m.type === "reset"));
+  await c.dispose();
+});
+
+test("controller: prompt flow reconstructs user/assistant messages and tool cards", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.send("hi", []);
+  await waitFor(() => posted.some((m) => m.type === "runState" && m.running === false));
+
+  const userStart = posted.find((m) => m.type === "messageStart" && m.message.role === "user");
+  assert.ok(userStart, "user message echoed by pi");
+  assert.equal(userStart.message.blocks[0].text, "hi");
+
+  assert.ok(posted.some((m) => m.type === "delta"), "streaming deltas posted");
+  assert.ok(posted.some((m) => m.type === "toolcallBlock"), "toolcall block posted");
+
+  const end = posted.find((m) => m.type === "messageEnd" && m.message.role === "assistant");
+  assert.equal(end.message.blocks[0].text, "Hello world !");
+  assert.equal(end.message.blocks[1].kind, "toolcall");
+  assert.equal(end.message.streaming, false);
+
+  const ts = posted.find((m) => m.type === "toolStart");
+  assert.equal(ts.tool.toolName, "bash");
+  const te = posted.find((m) => m.type === "toolEnd");
+  assert.equal(te.status, "done");
+  assert.equal(te.exitCode, 0);
+  assert.equal(te.output, "hi\n");
+
+  assert.equal(c.state, "idle");
+  assert.equal(c.messages.length, 2);
+  await c.dispose();
+});
+
+test("controller: permission request surfaces and denial blocks the tool", async (t) => {
+  const { deps, posted, uiRequests } = harness("ui");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.send("hi", []);
+  await waitFor(() => uiRequests.length > 0);
+
+  const perm = posted.find((m) => m.type === "permissionRequest");
+  assert.equal(perm.request.title, "Allow bash?");
+  assert.equal(perm.request.message, "echo hi");
+
+  c.respondUi(uiRequests[0].id, { confirmed: false });
+  await waitFor(() => posted.some((m) => m.type === "toolEnd" && m.status === "error"));
+  await waitFor(() => posted.some((m) => m.type === "runState" && m.running === false));
+  await c.dispose();
+});
+
+test("controller: history rebuild skips system, restores tool results", async (t) => {
+  const { deps, posted } = harness("history");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+
+  const reset = posted.find((m) => m.type === "reset");
+  assert.equal(reset.messages.length, 3); // user + assistant + bashExecution bubble, system skipped
+  assert.equal(reset.messages[1].blocks[0].kind, "thinking");
+  assert.equal(reset.messages[1].blocks[1].text, "earlier answer");
+  assert.equal(reset.messages[1].blocks[2].kind, "toolcall");
+  assert.equal(reset.messages[2].blocks[0].text, "!echo past");
+  assert.equal(reset.messages[2].blocks[1].kind, "toolcall");
+
+  const sync = posted.find((m) => m.type === "toolsSync");
+  assert.equal(sync.tools.length, 2);
+  assert.equal(sync.tools[0].status, "done");
+  assert.equal(sync.tools[0].output, "wrote a.txt");
+  assert.equal(sync.tools[0].canDiff, true);
+  assert.equal(sync.tools[1].output, "past\n");
+  await c.dispose();
+});
+
+test("controller: new session clears UI state", async (t) => {
+  const { deps, posted } = harness("history");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  assert.ok(c.messages.length > 0);
+  await c.newSession();
+  assert.equal(c.messages.length, 0);
+  const resets = posted.filter((m) => m.type === "reset");
+  assert.equal(resets[resets.length - 1].messages.length, 0);
+  await c.dispose();
+});
+
+test("controller: tree flattens message entries with depth, leaf and forkable", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.tree();
+  const tree = posted.find((m) => m.type === "sessionTree");
+  // only actionable branch points: the user prompt; assistant reply omitted
+  assert.equal(tree.nodes.length, 1);
+  assert.equal(tree.nodes[0].id, "e1");
+  assert.equal(tree.nodes[0].depth, 0);
+  assert.equal(tree.nodes[0].forkable, true);
+  assert.equal(tree.nodes[0].active, true, "on active branch path");
+});
+
+test("controller: forkAt returns original text and reloads session", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  const text = await c.forkAt("e1");
+  assert.equal(text, "first question");
+  const resets = posted.filter((m) => m.type === "reset");
+  assert.ok(resets.length >= 2, "reload posted reset");
+});
+
+test("controller: editResend navigates in-session and returns full prompt text", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  const text = await c.editResend("e1");
+  assert.equal(text, "first question");
+  assert.ok(posted.some((m) => m.type === "sessionTree"), "tree refreshed after rewind");
+  assert.ok(posted.some((m) => m.type === "reset"), "history rebuilt");
+});
+
+test("controller: switchSession reloads history and state", async (t) => {
+  const { deps, posted } = harness("history");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  assert.equal(c.messages.length, 3);
+  await c.switchSession("/tmp/other.jsonl");
+  assert.ok(posted.some((m) => m.type === "reset"));
+  assert.equal(c.state, "idle");
+});
+
+test("controller: auto-names unnamed session after first settled prompt", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.send("hi", []);
+  await waitFor(() => posted.some((m) => m.type === "state" && m.sessionName === "hi"));
+  assert.equal(c.sessionName, "hi");
+});
+
+test("controller: markdown export contains user and assistant sections", async (t) => {
+  const { deps } = harness("history");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  const md = await c.exportMarkdown();
+  assert.ok(md.includes("## User"));
+  assert.ok(md.includes("earlier question"));
+  assert.ok(md.includes("## Assistant"));
+  assert.ok(md.includes("earlier answer"));
+  assert.ok(md.includes("tool result (write)"));
+});
+
+test("controller: models/thinking/commands refreshed at startup", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  const models = posted.filter((m) => m.type === "models").pop();
+  assert.equal(models.models[0].id, "test-model");
+  const thinking = posted.filter((m) => m.type === "thinkingLevels").pop();
+  assert.deepEqual(thinking.levels, ["off", "high"]);
+  const cmds = posted.find((m) => m.type === "commands");
+  // 内置命令（/compact 等）排在最前，pi 提供的命令跟在后面
+  assert.equal(cmds.commands[0].source, "builtin");
+  assert.ok(cmds.commands.some((x) => x.name === "deploy"), "pi-provided command still listed");
+});
+
+test("controller: setModel updates state and refreshes thinking", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.setModel("test", "other-model");
+  assert.equal(c.currentModelId, "other-model");
+  const models = posted.filter((m) => m.type === "models").pop();
+  assert.equal(models.currentId, "other-model");
+});
+
+test("controller: runBash streams deltas and finishes with exit code", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.runBash("echo hi");
+  const start = posted.find((m) => m.type === "toolStart" && m.tool.toolCallId.startsWith("userbash-"));
+  assert.ok(start, "user bash card");
+  assert.equal(start.tool.args.command, "echo hi");
+  const bubble = posted.find((m) => m.type === "messageStart" && m.message.role === "user" && m.message.blocks[0]?.text === "!echo hi");
+  assert.ok(bubble, "synthetic !command bubble");
+  assert.equal(bubble.message.blocks[1].kind, "toolcall");
+  const end = posted.find((m) => m.type === "toolEnd" && m.toolCallId.startsWith("userbash-"));
+  assert.equal(end.status, "done");
+  assert.equal(end.exitCode, 0);
+  assert.equal(end.output, "hi\n");
+  assert.ok(posted.some((m) => m.type === "runState" && m.running === false));
+});
+
+test("controller: setFlags round-trips through get_state", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.setFlags({ autoCompaction: false, steeringMode: "all" });
+  const flags = posted.filter((m) => m.type === "sessionFlags").pop();
+  assert.equal(flags.autoCompaction, false);
+  assert.equal(flags.steeringMode, "all");
+});
+
+test("controller: unexpected exit auto-restarts then gives up after crash loop", async (t) => {
+  const { deps, posted } = harness("exit-early", { autoRestart: true });
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  // mock exits 30ms after each get_state。
+  //
+  // 崩溃 3 次后放弃 = 重启 **2** 次：第 3 次崩溃时 `crashTimestamps` 已经含本次，
+  // `length < 3` 不成立，直接进 error。之前写成 `<= 3` 实际是 4 次崩溃才放弃，
+  // 与 README 的「gives up after three crashes」对不上。
+  await waitFor(() => c.state === "error", 20000);
+  const restarts = posted.filter((m) => m.type === "system" && m.text.includes("Restarting pi"));
+  assert.equal(restarts.length, 2);
+  assert.ok(posted.some((m) => m.type === "state" && m.state === "error"));
+});
+
+test("controller: autoRestart disabled goes straight to error", async (t) => {
+  const { deps, posted } = harness("exit-early", { autoRestart: false });
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await waitFor(() => c.state === "error", 8000);
+  assert.equal(posted.filter((m) => m.type === "system" && m.text.includes("Restarting pi")).length, 0);
+});
+
+test("controller: autoTitle uses side process and names session", async (t) => {
+  const { deps, posted } = harness("normal", { autoTitle: true });
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.send("hi", []);
+  await waitFor(() => posted.some((m) => m.type === "state" && m.sessionName === "Mock title"), 15000);
+  assert.equal(c.sessionName, "Mock title");
+});
+
+test("controller: retryLast resends last user prompt", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.send("first question", []);
+  await waitFor(() => posted.some((m) => m.type === "runState" && m.running === false));
+  await c.retryLast();
+  await waitFor(() => posted.filter((m) => m.type === "messageStart" && m.message.role === "user").length === 2);
+  const prompts = posted.filter((m) => m.type === "messageStart" && m.message.role === "user");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].message.blocks[0].text, "first question");
+});
+
+test("controller: context pressure posted above threshold", async (t) => {
+  const { deps, posted } = harness("highctx");
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  const p = posted.find((m) => m.type === "contextPressure");
+  assert.ok(p, "pressure posted");
+  assert.equal(p.percent, 85);
+});
+
+test("controller: abort settles the run", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.abort();
+  await waitFor(() => posted.some((m) => m.type === "runState" && m.running === false));
+  assert.equal(c.state, "idle");
+  await c.dispose();
+});
+// ---- 重启恢复：会话必须作为**启动参数**交给 pi ----
+// 为什么这么测：以前恢复靠“启动后 switch_session”，pi 会先开出一个空白会话，
+// 切换失败就停在空白页。现在必须一启动就带上 --session <文件>。
+
+const baseConfig = {
+  piPath: "",
+  continueSession: false,
+  autoAttachContext: true,
+  autoCompaction: true,
+  autoRetry: true,
+  steeringMode: "one-at-a-time",
+  autoRestart: true,
+  autoTitle: true,
+};
+
+test("launch args: restore session uses --session, not --continue", () => {
+  const args = buildLaunchArgs({ ...baseConfig, sessionPath: "/s/A.jsonl" }, "/bridge.ts");
+  assert.deepEqual(args.slice(0, 4), ["--mode", "rpc", "--session", "/s/A.jsonl"]);
+  assert.ok(!args.includes("--continue"), "sessionPath and --continue are mutually exclusive");
+  assert.deepEqual(args.slice(4), ["-e", "/bridge.ts"]);
+});
+
+test("launch args: --session wins even if continueSession is set", () => {
+  const args = buildLaunchArgs({ ...baseConfig, continueSession: true, sessionPath: "/s/B.jsonl" }, "/bridge.ts");
+  assert.ok(args.includes("--session"));
+  assert.ok(!args.includes("--continue"));
+});
+
+test("launch args: plain resume and fresh sessions", () => {
+  const cont = buildLaunchArgs({ ...baseConfig, continueSession: true }, "/bridge.ts");
+  assert.deepEqual(cont, ["--mode", "rpc", "--continue", "-e", "/bridge.ts"]);
+  const fresh = buildLaunchArgs(baseConfig, "/bridge.ts");
+  assert.deepEqual(fresh, ["--mode", "rpc", "-e", "/bridge.ts"]);
+});
+
+test("controller: refreshCommands merges builtin commands ahead of pi commands", async (t) => {
+  const { deps, posted } = harness();
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  await c.refreshCommands();
+  await waitFor(() => posted.some((m) => m.type === "commands"));
+
+  const msg = posted.filter((m) => m.type === "commands").pop();
+  const names = msg.commands.map((x) => x.name);
+  assert.ok(names.includes("compact"), "builtin /compact listed");
+  assert.ok(names.includes("export"), "builtin /export listed");
+  assert.ok(names.includes("deploy"), "pi-provided command still listed");
+  // 内置在前
+  assert.equal(msg.commands[0].source, "builtin");
+  // 内置命令不重复
+  assert.equal(names.filter((n) => n === "compact").length, 1);
+});
+
+test("removeQueued: deletes one entry and re-queues the rest with its original kind", async () => {
+  // pi 的 RPC 只有 `clear_queue`（全清），没有单条删除。用户排了三条消息、
+  // 只想撤掉中间那条时，只能全清再重打 —— 所以 removeQueued 走：
+  //   clear_queue 取回全部 → 丢掉目标 → 剩下的按原顺序、原 kind 重新 prompt 入队。
+  //
+  // 这里用 `Object.create(Controller.prototype)` 绕过构造函数（不 spawn 子进程），
+  // 只把该方法依赖的字段摆上：client / running / queuedMedia / deps。
+  const calls = [];
+  const posts = [];
+  const c = Object.create(Controller.prototype);
+  c.client = {
+    alive: true,
+    request: async (command, args) => {
+      calls.push({ command, args });
+      if (command === "clear_queue") {
+        // 模拟队列：两条 steer、一条 follow-up
+        return { steering: ["first", "second", "third"], followUp: ["later"] };
+      }
+      return {};
+    },
+  };
+  c.running = true;
+  c.queuedMedia = { steer: [], followUp: [] };
+  c.deps = { post: (m) => posts.push(m), log: () => {} };
+
+  // 删掉 steer 队列里下标 1 的 "second"
+  await c.removeQueued("steer", 1);
+
+  assert.equal(calls[0].command, "clear_queue", "先全清拿到当前队列");
+  const requeued = calls.slice(1);
+  assert.deepEqual(
+    requeued.map((r) => r.args.message),
+    ["first", "third", "later"],
+    "剩下的按原顺序重发：steer 在前，followUp 在后",
+  );
+  assert.deepEqual(
+    requeued.map((r) => r.args.streamingBehavior),
+    ["steer", "steer", "followUp"],
+    "kind 必须保留，否则重新入队的位置就变了",
+  );
+  assert.ok(
+    requeued.every((r) => r.command === "prompt"),
+    "重发用的是 prompt + streamingBehavior（运行中的入队语义）",
+  );
+  assert.equal(posts.length, 0, "顺利时不打扰用户");
+});
+
+test("removeQueued: does nothing when pi is idle", async () => {
+  // 空闲时没有队列；此时再发 prompt 会变成一条**新消息**，绝不能重发。
+  const calls = [];
+  const c = Object.create(Controller.prototype);
+  c.client = { alive: true, request: async (command) => (calls.push(command), {}) };
+  c.running = false;
+  c.queuedMedia = { steer: [], followUp: [] };
+  c.deps = { post: () => {}, log: () => {} };
+  await c.removeQueued("steer", 0);
+  assert.deepEqual(calls, [], "空闲状态下直接返回，一个请求都不发");
+});
+
+test("removeQueued: re-queues images that were attached to a queued message", async () => {
+  // pi 的 queue_update / clear_queue 只回传**文本**，图片在 RPC 层看不见。
+  // 不把发送时记下的图片补回去，用户粘的图会在「删一条」之后消失。
+  const calls = [];
+  const img = { data: "AAAA", mimeType: "image/png" };
+  const c = Object.create(Controller.prototype);
+  c.client = {
+    alive: true,
+    request: async (command, args) => {
+      calls.push({ command, args });
+      if (command === "clear_queue") return { steering: ["with pic", "plain"], followUp: [] };
+      return {};
+    },
+  };
+  c.running = true;
+  c.queuedMedia = { steer: [[img], []], followUp: [] };
+  c.deps = { post: () => {}, log: () => {} };
+
+  await c.removeQueued("steer", 1); // 删掉 "plain"，留下 "with pic"
+
+  const requeued = calls.slice(1);
+  assert.equal(requeued.length, 1);
+  assert.equal(requeued[0].args.message, "with pic");
+  assert.deepEqual(requeued[0].args.images, [{ type: "image", data: "AAAA", mimeType: "image/png" }]);
+  // 重新入队只剩 "with pic"，它那张图必须跟着回去；被删掉那条本来就没图
+  assert.deepEqual(c.queuedMedia, { steer: [[img]], followUp: [] }, "留下的那条图片要跟着重发，删掉那条不留痕");
+});
+
+test("buildQueued: image-only messages keep their own pictures (no cross-talk)", async () => {
+  // 「只粘一张图、没打字」的排队消息文本是空串。多条空串之间无法用文本区分，
+  // 所以图片必须按**顺序**对齐 —— 按文本匹配会让它们互相串图。
+  const a = { data: "AAAA", mimeType: "image/png" };
+  const b = { data: "BBBB", mimeType: "image/png" };
+  const c = Object.create(Controller.prototype);
+  // 三条排队消息：第一条带图 A、第二条纯文字、第三条带图 B
+  c.queuedMedia = { steer: [[a], [], [b]], followUp: [] };
+
+  const entries = c.buildQueued(["", "hello", ""], "steer");
+  assert.equal(entries.length, 3);
+  assert.deepEqual(entries[0].images, [a], "第一条（只有图）应对上 A");
+  assert.deepEqual(entries[1].images, [], "纯文字那条不带图");
+  assert.deepEqual(entries[2].images, [b], "第三条（只有图）应对上 B，不能拿到 A");
+  // 文本原样保留，空白由视图层决定怎么渲染
+  assert.deepEqual(entries.map((e) => e.text), ["", "hello", ""], "文本要原样传下去");
+});
+
+test("buildQueued: consuming from the head keeps the tail aligned", async () => {
+  // 队列是 FIFO，pi 消费队头。消掉两条之后，剩下两条应仍然对上自己的图片。
+  const a = { data: "AAAA", mimeType: "image/png" };
+  const b = { data: "BBBB", mimeType: "image/png" };
+  const c = Object.create(Controller.prototype);
+  c.queuedMedia = { steer: [[a], [], [b]], followUp: [] };
+
+  // pi 消费掉前两条，只剩最后一条
+  const entries = c.buildQueued([""], "steer");
+  assert.deepEqual(entries[0].images, [b], "剩下的那条应拿到尾部的 B");
+  // 记录也被裁短，不会无限长
+  assert.equal(c.queuedMedia.steer.length, 1, "media 应裁到与队列同样长");
+});
+
+// ------------------------------------------------ 无工作区时的目录回退 ----
+
+test("resolveStartCwd: a workspace folder always wins over lastCwd", async () => {
+  const { resolveStartCwd } = await import("./build/rpc.cjs");
+  const folder = { uri: { fsPath: "/proj/a" } };
+  assert.equal(resolveStartCwd([folder], "/proj/old", () => true), "/proj/a");
+  // 有工作区时即使 lastCwd 还在也不该用它
+  assert.equal(resolveStartCwd([folder, { uri: { fsPath: "/proj/b" } }], undefined, () => true), "/proj/a");
+});
+
+test("resolveStartCwd: with no workspace it falls back to lastCwd", async () => {
+  // 这个回退是「空窗口也能继续用」的关键。
+  //
+  // 用户实测的 bug：空窗口启动时 buildFor 有这层兜底（建好了会话、能对话），
+  // 关掉面板后 tab 被销毁，再点插件走 onTabAction —— 那里**只看 workspaceFolders**，
+  // 于是空 → 弹「open a workspace folder first」。表现是「第一次能开，第二次才报错」。
+  const { resolveStartCwd } = await import("./build/rpc.cjs");
+  assert.equal(resolveStartCwd(undefined, "/proj/old", () => true), "/proj/old");
+  assert.equal(resolveStartCwd([], "/proj/old", () => true), "/proj/old");
+});
+
+test("resolveStartCwd: a stale lastCwd is ignored", async () => {
+  // 目录被删掉之后不能硬用它建会话（pi 会在一个不存在的 cwd 里启动）
+  const { resolveStartCwd } = await import("./build/rpc.cjs");
+  assert.equal(resolveStartCwd(undefined, "/gone", () => false), undefined);
+  assert.equal(resolveStartCwd(undefined, undefined, () => true), undefined);
+  assert.equal(resolveStartCwd([], undefined, () => true), undefined);
+});
+
+
+// ------------------------------------------- 改动文件列表的路径规范化 ----
+
+test("resolvePathKey: windows treats e:/foo and E_BSLASH_foo as one file", async () => {
+  // 用户实测：「点文件修改列表里的文件，还是打开文件，不是 diff」。
+  //
+  // pi 的工具参数经常是 `e:/std/proj/src/a.ts`（小写盘符 + 正斜杠），
+  // 而列表回传的是相对路径、解析成 `E:\std\proj\src\a.ts`（大写 + 反斜杠）。
+  // 旧实现 `isAbsolute(raw) ? raw : path.resolve(...)` 对绝对路径原样返回，
+  // 于是 Map key 的字符串形态不一致 → 查不到快照 → 退回「直接打开文件」。
+  const { resolvePathKey } = await import("./build/rpc.cjs");
+  const BS = String.fromCharCode(92); // 反斜杠：本文件的写入链路会吃掉转义，只能构造
+  const cwd = `E:${BS}std${BS}proj`;
+
+  const slashAbs = resolvePathKey(cwd, "e:/std/proj/src/a.ts", "win32");
+  const bslashAbs = resolvePathKey(cwd, `E:${BS}std${BS}proj${BS}src${BS}a.ts`, "win32");
+  const slashRel = resolvePathKey(cwd, "src/a.ts", "win32");
+  const bslashRel = resolvePathKey(cwd, `src${BS}a.ts`, "win32");
+
+  assert.equal(slashAbs.key, bslashAbs.key, "正斜杠 / 小写盘符 与 反斜杠 / 大写盘符 必须同 key");
+  assert.equal(bslashAbs.key, slashRel.key, "相对路径解析后要与绝对路径同 key");
+  assert.equal(slashRel.key, bslashRel.key, "相对路径的正反斜杠也要归一");
+
+  // absPath 归一到反斜杠，供 vscode.Uri.file 使用。
+  // 盘符的大小写保留调用方传进来的那一个（Windows 文件系统不敏感，不必强改）。
+  assert.equal(slashAbs.absPath.toLowerCase(), `e:${BS}std${BS}proj${BS}src${BS}a.ts`);
+  assert.equal(slashRel.absPath, `E:${BS}std${BS}proj${BS}src${BS}a.ts`);
+});
+
+test("resolvePathKey: POSIX keeps case sensitivity", async () => {
+  // Linux/macOS 上 A.ts 和 a.ts 是两个不同的文件，不能小写化。
+  //
+  // 注意：这个测试在 Windows 上跑时，`path.resolve` 仍然是 win32 实现，
+  // 所以路径形态带盘符 —— 我们要验证的只是「platform !== win32 时不做 toLowerCase」。
+  const { resolvePathKey } = await import("./build/rpc.cjs");
+  const BS = String.fromCharCode(92);
+  const upper = resolvePathKey(`C:${BS}proj`, `C:${BS}proj${BS}A.ts`, "linux");
+  const lower = resolvePathKey(`C:${BS}proj`, `C:${BS}proj${BS}a.ts`, "linux");
+  assert.notEqual(upper.key, lower.key, "POSIX 必须区分大小写");
+  assert.ok(upper.key.endsWith("A.ts"), "key 应保留原始大小写");
+});
+
+test("resolvePathKey: collapses dot segments", async () => {
+  const { resolvePathKey } = await import("./build/rpc.cjs");
+  const BS = String.fromCharCode(92);
+  const a = resolvePathKey(`E:${BS}proj`, "./src/../src/a.ts", "win32");
+  assert.equal(a.absPath, `E:${BS}proj${BS}src${BS}a.ts`);
+});
+
+// --------------------------------------------------- 会话树：回退语义 ----
+
+test("turnEndOf: rewinding to a prompt lands on the end of its turn", async () => {
+  // 用户反馈：「rewind 点 4，我希望的是看到 4 和他的回复」。
+  //
+  // 树里只显示 user message，但 `navigateTree(4)` 会把会话停在 4 本身，
+  // 它的回复（4 的后代）看不见。这里沿子链往下走，遇到**下一条提问**才停。
+  const c = Object.create(Controller.prototype);
+  const tree = {
+    entry: { id: "u4", type: "message", message: { role: "user" } },
+    children: [
+      {
+        entry: { id: "a4", type: "message", message: { role: "assistant" } },
+        children: [
+          { entry: { id: "t4", type: "message", message: { role: "toolResult" } }, children: [
+            { entry: { id: "u5", type: "message", message: { role: "user" } }, children: [] },
+          ] },
+        ],
+      },
+    ],
+  };
+  // 没有回复时应回到提问自己
+  assert.equal(c.turnEndOf({ entry: { id: "u9", type: "message", message: { role: "user" } }, children: [] }, new Set()), "u9");
+  // 有回复时回到回合末尾（下一条提问 u5 之前）
+  assert.equal(c.turnEndOf(tree, new Set()), "t4");
+});
+
+test("turnEndOf: at a fork it follows the active branch", async () => {
+  // 分叉处不能瞎走 —— 要跟着当前叶子所在的链
+  const c = Object.create(Controller.prototype);
+  const tree = {
+    entry: { id: "u1", type: "message", message: { role: "user" } },
+    children: [
+      { entry: { id: "old", type: "message", message: { role: "assistant" } }, children: [] },
+      { entry: { id: "new", type: "message", message: { role: "assistant" } }, children: [] },
+    ],
+  };
+  assert.equal(c.turnEndOf(tree, new Set(["new"])), "new", "应走 active 链上的那条");
+  // activeChain 里一条都没有时退回最后一个（最近尝试的那条）
+  assert.equal(c.turnEndOf(tree, new Set()), "new");
+});

@@ -1,0 +1,47 @@
+# ---- 源码与开发设施：不随扩展发布 ----
+src/**
+test/**
+scripts/**
+.github/**
+.vscode/**
+esbuild.mjs
+vite.config.ts
+tsconfig.json
+tsconfig.webview-vue.json
+.gitignore
+.gitattributes
+
+# ---- 构建/测试残留 ----
+**/*.map
+*.vsix
+# 临时脚本 / 预览产物 / 截图。
+# 为什么要四条：vsce 用 minimatch 匹配，而 minimatch 默认 **matchBase=false** ——
+# `.tmp-*` 只匹配仓库根目录那一层，且只匹配「条目本身」，目录**里面的内容**匹配不到。
+# 实测演进（每次都真的打包验证）：
+#   只有 `.tmp-*`              → `.tmp-probe/inner.txt` 照样进包
+#   加 `.tmp-*` + `.tmp-*/*`   → 根目录挡住了，`sub/.tmp-c.txt` 又漏了
+#   四条齐全                    → 根层文件 / 根层目录内容 / 子层文件 / 子层目录内容 全部挡住
+.tmp-*
+.tmp-*/**
+**/.tmp-*
+**/.tmp-*/**
+
+# ---- pi 在自测时创建的文件 ----
+pi-session-*.html
+empty.txt
+untitled.txt
+hello-test.md
+sample-note.md
+notes-workspace.md
+
+# ---- 内部文档（约 95KB）：写给贡献者，装扩展的人用不到 ----
+# README 里用相对路径引用了 docs/requirements.md 与 docs/security-review.md，
+# 那是给 GitHub 网页读者准备的；Marketplace 页面的相对链接会解析到 repository 字段，
+# 所以这两个链接在仓库里仍然有效。
+docs/**
+
+# ---- README 用的截图：不随扩展发布 ----
+# Marketplace 的 README 应该用 raw.githubusercontent 的绝对地址引用它们，
+# 相对路径在 Marketplace 页面上解析不到。这两张加起来 730KB，
+# 塞进 vsix 只会让安装包从 222KB 涨到 913KB。
+media/snapshot-*.png

@@ -1,0 +1,32 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "types": ["node", "vscode"],
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true
+  },
+  "include": ["src/**/*.ts"],
+  /**
+   * ⚠️ `src/webview-shared` 被排除是因为它由 `tsconfig.webview-vue.json` 归 webview
+   * 那套（DOM lib）配置检查。两份 tsconfig 是手写分工，不是 project references ——
+   * 所以这是一个**静默陷阱**：
+   *
+   *   宿主代码如果 `import { ... } from "./webview-shared/xxx"`，这里不会报错，
+   *   但那个文件也**没有**被宿主这套 strict 规则检查过（DOM 类型、`noUnusedLocals`
+   *   等都不同）。而 `webview-shared` 里的模块（state / search / markdown …）确实
+   *   是纯逻辑、宿主理论上用得到。
+   *
+   * 现状是宿主只用它的**类型**（protocol.ts 在 src/shared，不在这里），所以没问题。
+   * 若将来真要复用实现代码，请把那个文件挪到 `src/shared/`，别直接 import。
+   */
+  "exclude": ["src/webview", "src/webview-vue", "src/webview-shared"]
+}

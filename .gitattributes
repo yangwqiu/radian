@@ -1,0 +1,10 @@
+# 统一换行符：仓库与工作区都用 LF。
+# 没有这行时，Windows 上 core.autocrlf 会把 checkout 出来的文件转成 CRLF、
+# 提交时再转回 LF，导致每次 git 操作都刷一堆 "LF will be replaced by CRLF" 警告，
+# 而且跨平台 CI 上文件内容比对会出现抖动（测试里有对文件内容做字符串断言的用例）。
+* text=auto eol=lf
+
+# 二进制文件不做换行转换
+*.png binary
+*.vsix binary
+*.ico binary

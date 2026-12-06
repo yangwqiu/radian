@@ -1,0 +1,255 @@
+{
+  "name": "radian",
+  "displayName": "Radian - Pi Agent for VS Code",
+  "description": "Material 3 chat panel for the pi coding agent: streaming transcript, tool cards, diff review before writes",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yangwqiu/radian"
+  },
+  "bugs": {
+    "url": "https://github.com/yangwqiu/radian/issues"
+  },
+  "homepage": "https://github.com/yangwqiu/radian#readme",
+  "author": {
+    "name": "yangwqiu",
+    "email": "364843751+yangwqiu@users.noreply.github.com",
+    "url": "https://github.com/yangwqiu"
+  },
+  "version": "0.1.0",
+  "publisher": "yangwqiu",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "pi",
+    "agent",
+    "ai",
+    "chat",
+    "vscode",
+    "material",
+    "diff",
+    "review",
+    "session"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onWebviewPanel:radian"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "radian.open",
+        "title": "Radian: Open Chat"
+      },
+      {
+        "command": "radian.toggle",
+        "title": "Radian: Toggle Chat Panel",
+        "icon": {
+          "light": "media/radian-light.svg",
+          "dark": "media/radian-dark.svg"
+        }
+      },
+      {
+        "command": "radian.newSession",
+        "title": "Radian: New Session"
+      },
+      {
+        "command": "radian.abort",
+        "title": "Radian: Stop Current Run"
+      },
+      {
+        "command": "radian.sendSelection",
+        "title": "Radian: Send Selection to Chat"
+      },
+      {
+        "command": "radian.explainSelection",
+        "title": "Radian: Explain Selection"
+      },
+      {
+        "command": "radian.testsSelection",
+        "title": "Radian: Add Tests for Selection"
+      },
+      {
+        "command": "radian.refactorSelection",
+        "title": "Radian: Refactor Selection"
+      },
+      {
+        "command": "radian.restart",
+        "title": "Radian: Restart Agent Process"
+      },
+      {
+        "command": "radian.resetLayout",
+        "title": "Radian: Clean Up Editor Layout"
+      },
+      {
+        "command": "radian.showLogs",
+        "title": "Radian: Show Logs"
+      },
+      {
+        "command": "radian.fixErrors",
+        "title": "Radian: Fix Errors (diagnostics)"
+      },
+      {
+        "command": "radian.exportLogs",
+        "title": "Radian: Export Logs"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "radian.open",
+        "key": "ctrl+alt+p",
+        "mac": "cmd+alt+p"
+      },
+      {
+        "command": "radian.newSession",
+        "key": "ctrl+alt+n",
+        "mac": "cmd+alt+n"
+      },
+      {
+        "command": "radian.sendSelection",
+        "key": "ctrl+alt+e",
+        "mac": "cmd+alt+e",
+        "when": "editorHasSelection"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "radian.toggle",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "radian.sendSelection",
+          "when": "editorHasSelection",
+          "group": "radian@1"
+        },
+        {
+          "command": "radian.explainSelection",
+          "when": "editorHasSelection",
+          "group": "radian@2"
+        },
+        {
+          "command": "radian.testsSelection",
+          "when": "editorHasSelection",
+          "group": "radian@3"
+        },
+        {
+          "command": "radian.refactorSelection",
+          "when": "editorHasSelection",
+          "group": "radian@4"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Radian",
+      "properties": {
+        "radian.piPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the pi executable. Leave empty to auto-detect (PATH, then ~/.pi/agent/bin)."
+        },
+        "radian.autoAttachContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically attach the active file and selection as context when sending a prompt."
+        },
+        "radian.continueSession": {
+          "type": "boolean",
+          "default": false,
+          "description": "Resume the most recent pi session on startup (--continue). Off by default: opening Radian starts a NEW conversation; load history explicitly via the session history picker."
+        },
+        "radian.autoCompaction": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let pi automatically compact the context when it grows large (applied to the session on startup/change)."
+        },
+        "radian.autoRetry": {
+          "type": "boolean",
+          "default": true,
+          "description": "Let pi automatically retry failed assistant turns (applied to the session on startup/change)."
+        },
+        "radian.steeringMode": {
+          "type": "string",
+          "enum": [
+            "one-at-a-time",
+            "all"
+          ],
+          "default": "one-at-a-time",
+          "description": "How steering messages sent during a run are delivered."
+        },
+        "radian.autoRestart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically restart pi after an unexpected exit and restore the previous session (gives up after 3 crashes within 30s)."
+        },
+        "radian.includeOpenEditors": {
+          "type": "boolean",
+          "default": false,
+          "description": "When attaching editor context, also include the list of open editor files."
+        },
+        "radian.autoTitle": {
+          "type": "boolean",
+          "default": true,
+          "description": "Generate session titles with a short side model call (ephemeral pi process) instead of truncating the first prompt."
+        },
+        "radian.compactThreshold": {
+          "type": "number",
+          "default": 80,
+          "description": "Context usage percent at which Radian suggests compacting (0 disables the warning)."
+        },
+        "radian.maxTabs": {
+          "type": "number",
+          "default": 4,
+          "description": "Maximum parallel pi sessions (tabs) per workspace folder."
+        },
+        "radian.notifyOnPermission": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification when pi is waiting for a permission decision while the window is not focused."
+        },
+        "radian.notifyOnComplete": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show a notification when a run finishes while the VSCode window is not focused."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.mjs && vite build",
+    "watch": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p tsconfig.json && vue-tsc --noEmit -p tsconfig.webview-vue.json",
+    "pretest": "npm run build",
+    "test": "node --test \"test/*.test.mjs\"",
+    "package": "node scripts/package.mjs",
+    "vscode:prepublish": "npm run build"
+  },
+  "icon": "media/radian-icon.png",
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.96.0",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.24.0",
+    "highlight.js": "^11.9.0",
+    "jsdom": "^29.1.1",
+    "marked": "^12.0.2",
+    "typescript": "^5.6.0",
+    "vite": "^6.4.6",
+    "vue": "^3.5.46",
+    "vue-tsc": "^2.2.12"
+  }
+}

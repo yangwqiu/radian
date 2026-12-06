@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]  # 默认分支是 master，main 保留兼容
+  pull_request:
+
+# ---- 取消同一分支上的旧运行 ----
+# 连续 push 时（尤其是修 typo 连着推几次），旧的那次已经没意义了，
+# 让它跑完只会白烧 CI 额度并抢 runner。
+# 注意：这里用 cancel-in-progress: true（与 publish.yml 相反）——
+# CI 只是跑测试，中途杀掉没有任何副作用；而发布 Marketplace 是有副作用的，
+# 所以那边要让它跑完。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - run: npm test

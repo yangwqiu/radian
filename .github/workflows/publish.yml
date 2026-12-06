@@ -1,0 +1,168 @@
+# =====================================================================
+# 发布工作流 · 打 tag 即发版
+# ---------------------------------------------------------------------
+# 作用：推送 `v*` 形式的标签时，自动打包并把扩展发布到 VS Code Marketplace。
+#
+# 认证方式：**Trusted Publishing（OIDC）**，不使用 PAT。
+#   - 本工作流通过 `id-token: write` 向 GitHub 申请一个 OIDC 身份令牌，
+#     该令牌的 audience 是 `marketplace.visualstudio.com`；
+#   - vsce 拿这个令牌向 Marketplace 换取一个**有效期约 15 分钟**的会话凭据，
+#     再用它执行发布；
+#   - 所以 CI 里没有任何长期密钥，泄露风险为 0，也不需要每年轮换 PAT。
+#
+# ⚠️ 前提（必须先在网页上配好，否则本工作流第一次跑就会失败）：
+#   1. 已在 https://marketplace.visualstudio.com/manage 创建 publisher（ID: yangwqiu）
+#   2. 已在该 publisher 下创建 Trusted Publishing policy，且四个字段**逐字**匹配：
+#        Policy name:      Release workflow          （名字随意）
+#        Repository owner: yangwqiu
+#        Repository:       radian
+#        Workflow:         publish.yml              （= 本文件名）
+#        Environment:      （留空）
+#      因为本工作流没有声明 `environment:`，policy 里的 Environment 必须留空；
+#      若将来想加"人工批准"环节，两处必须同时改成同一个名字。
+#   3. vsce >= 4.1.1（`--oidc` 是 v4 才有的特性，v3 会报 unknown option）
+#
+# 发版流程（本地两行命令）：
+#   git tag v0.1.0
+#   git push origin v0.1.0
+# =====================================================================
+
+name: Publish Extension
+
+# ---------------------------------------------------------------------
+# 触发条件：只响应 tag 推送，不响应普通提交。
+# 用 `v*` 而不是 `v[0-9]*` 是为了兼容 v0.1.0 / v1.0.0-rc.1 之类的写法。
+# ---------------------------------------------------------------------
+on:
+  push:
+    tags:
+      - "v*"
+
+# ---------------------------------------------------------------------
+# 权限最小化。
+#   contents: read  —— 只需要读代码
+#   id-token: write —— **Trusted Publishing 的命门**。
+#                      少了这一行，GitHub 就不会签发 OIDC 令牌，
+#                      vsce 会报无法获取 token，且错误信息非常笼统。
+# 注意：不要在这里加 `contents: write`，本工作流不写仓库。
+# ---------------------------------------------------------------------
+permissions:
+  contents: read
+  id-token: write
+
+# ---------------------------------------------------------------------
+# 防止两个发布任务并发。
+# group 用 ref_name（tag 名）而不是 ref（完整 refs/tags/xxx），
+# 这样同一个 tag 的重跑会互相取消/排队，不同 tag 互不影响。
+# cancel-in-progress: false —— 发布到 Marketplace 是有副作用的操作，
+# 中途硬取消可能留下"版本已占用但产物不全"的尴尬状态，
+# 所以让它在进行中的任务跑完，后来的排队。
+# ---------------------------------------------------------------------
+concurrency:
+  group: publish-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish to Marketplace
+    runs-on: ubuntu-latest
+    steps:
+      # 1) 取代码。fetch-depth: 0 —— 需要完整的 git 历史，
+      #    因为后面要用 `git describe` 做 tag 与 version 的一致性校验。
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 2) Node ≥ 22：vsce 4.x 的 engines 要求，低于 22 直接装不上。
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # 3) 严格安装：用 package-lock.json 还原依赖，不用 `npm install`
+      #    —— 后者可能偷偷升级次版本，导致"本地能打、CI 打不出"。
+      - name: Install dependencies
+        run: npm ci
+
+      # -----------------------------------------------------------------
+      # 4) 校验 tag 与 package.json 的 version 是否一致。
+      #    为什么必须有这一步：
+      #      Marketplace 的版本号一旦发布就**不能覆盖**。如果 tag 打了 v0.2.0
+      #      而 package.json 还是 0.1.0，发布出去的就是 0.1.0，
+      #      版本对不上，而且 0.2.0 这个 tag 对应的产物根本不存在——
+      #      排查起来非常费劲（发布是"成功"的，只是版本不对）。
+      #    所以宁可在这里失败，也不要发出一个错版本的包。
+      # -----------------------------------------------------------------
+      - name: Verify tag matches package.json version
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          echo "tag 版本      : ${TAG_VERSION}"
+          echo "package 版本 : ${PKG_VERSION}"
+          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "::error::标签 v${TAG_VERSION} 与 package.json 的 version ${PKG_VERSION} 不一致。请先把 package.json 的 version 改成 ${TAG_VERSION}，或改为打 v${PKG_VERSION} 标签。"
+            exit 1
+          fi
+          echo "✅ 版本一致，继续发布"
+
+      # -----------------------------------------------------------------
+      # 5) 发布前跑一遍质量门禁。
+      #    CI 已经在 push/PR 时跑过一次，这里再跑的理由是：
+      #    tag 可能打在某个没有经过 CI 的提交上（比如本地改完直接打 tag 推上来），
+      #    而 Marketplace 的发布不可撤销，宁可多花 40 秒。
+      # -----------------------------------------------------------------
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      # -----------------------------------------------------------------
+      # 6) 显式打包出 vsix，而不是让 `vsce publish` 内部悄悄打包。
+      #    好处：
+      #      - 产物能作为 artifact 留存，可在 GitHub Release 里分发；
+      #      - `npm run package` 会触发 `vscode:prepublish`（= npm run build），
+      #        确保 dist/ 是最新构件；
+      #      - 出问题时可单独下载 vsix 手工安装复现。
+      # -----------------------------------------------------------------
+      - name: Package VSIX
+        run: npm run package
+
+      # -----------------------------------------------------------------
+      # 7) 真正发布。
+      #    --oidc         : 走 Trusted Publishing，不用 PAT
+      #    -i <vsix>      : 发布上一步已经打好的包，避免重复构建
+      #    --no-dependencies: 依赖已由 esbuild/vite 打进 dist/，
+      #                       package.json 里也没有 dependencies 字段，
+      #                       关闭 vsce 的依赖探测，和本地打包行为保持一致
+      #
+      #    这里不用 `npx vsce`，而是直接调 node_modules/.bin/vsce：
+      #      npx 在找不到本地 bin 时会**联网下载**最新版，
+      #      那就可能出现「CI 跑的 vsce 版本和 lock 文件里的不一致」，
+      #      发布工具的版本漂移是排查噩梦。用确定路径，装的是什么就是什么。
+      # -----------------------------------------------------------------
+      - name: Publish to Marketplace
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          VSIX="radian-${VERSION}.vsix"
+          echo "发布 ${VSIX}"
+          ./node_modules/.bin/vsce publish --oidc --no-dependencies -i "${VSIX}"
+
+      # -----------------------------------------------------------------
+      # 8) 留存产物。即使发布成功，artifacts 也有用：
+      #    以后想回滚到某个版本、或验证"当时发出去的到底是什么字节"。
+      #    if: always() 保证即使上一步失败，只要打出了 vsix 也会上传，
+      #    方便失败时排查（比如 package.json 里混进了不该有的文件）。
+      # -----------------------------------------------------------------
+      - name: Upload VSIX artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: radian-vsix
+          path: "*.vsix"
+          if-no-files-found: warn
+          retention-days: 30

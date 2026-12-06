@@ -1,0 +1,5621 @@
+/* Radian webview — Material Design 3 skin.
+   All colors from VSCode theme variables; tints via color-mix (light/dark/HC safe).
+
+   文件结构说明（class 名是公共契约：测试与交互定位都依赖它们，不要随意改名）：
+     1. `:root` —— Material Design 3 设计 token（色彩角色 / 形状 / 高程 / 类型 / 动效）；
+     2. 「基础层」—— 全局 reset、主题适配、state layer 工具类；
+     3. 各组件的历史规则（早期版本的排版与时间线结构，**必须保留**，
+        因为时间线 / 轨道 / 补全菜单的定位逻辑被测试与交互依赖）；
+     4. 文件末尾「Material Design 3 skin」小节 —— 按 P0→P2 顺序**覆盖**上面那些
+        纯视觉属性，把它们改写成 M3 形态（filled field / filled card / dialog / menu …）。
+
+   为什么是「末尾覆盖」而不是就地重写：
+     - 上面的规则里混着事故修复（flex 压缩、sticky 堆叠、pre 空白、z-index 分档），
+       就地改动很容易连带破坏交互；
+     - 覆盖层集中在文件末尾，审查 / 回滚都只看一段（删掉末尾小节即恢复旧皮肤）。
+
+   硬约束（来自 docs/PROMPT-UI-MATERIAL.md）：
+     - 既有 class 名不得删除或重命名，新增 class 统一 `md-` 前缀；
+     - 禁止毛玻璃 / 大面积 blur / 外部字体 / 组件库；
+     - 亮色、暗色、高对比三个主题都要可读；
+     - 不在滚动容器 / markdown / 流式文本上挂 filter、animation、transition。 */
+
+/* ==========================================================================
+   1. Material Design 3 设计 token（S1）
+   ==========================================================================
+   设计原则：M3 的「色彩角色」不写死成 Material 的紫色调，而是映射到 VS Code
+   主题变量。这样用户切换亮色 / 暗色 / 自定义主题时，整个界面自动跟着变，
+   同时保留 M3 的语义分层（primary / surface / surface-container / outline …）。
+
+   回退值（第二个参数）只在 VS Code 变量缺失时用到，取 M3 baseline 紫色。 */
+:root {
+  /* ---- 色彩角色（color roles） ---- */
+  /* 主色：跟随 VS Code 的主按钮色 */
+  --md-primary: var(--vscode-button-background, #6750a4);
+  /* 主色上的前景（按钮文字） */
+  --md-on-primary: var(--vscode-button-foreground, #ffffff);
+  /* 主色容器：用作「选中 / 强调 / 用户消息」底色。
+     混色源刻意用 `--md-primary-text`（亮一点的 link 色）而不是 `--md-primary`：
+     后者在暗色主题里是深蓝（如 #0e639c），混 18% 到底色上几乎还是黑的，看起来依然“灰”；
+     换成亮蓝后同样的不透明度才真的像一块有颜色的面。20% 仍远不足以影响正文对比度。 */
+  --md-primary-container: color-mix(in srgb, var(--md-primary-text) 20%, var(--md-surface));
+  --md-on-primary-container: var(--md-on-surface);
+  /* 说明：上面的 `*-container` 全部用「不透明基色」混合（而不是 `transparent`）。
+     半透明背景在**没有重叠**时看起来和混合色一样，但一旦元素盖住别的内容
+     （吸顶用户卡 sticky 在消息上方、气泡里嵌套工具卡），就会把下层文字透出来，
+     像一块毛玻璃（真实事故：气泡里能看到下一条消息的代码）。 */
+  /* 主色 hover（VS Code 没给 hover 色时把主色压深一档） */
+  --md-primary-hover: var(--vscode-button-hoverBackground, color-mix(in srgb, var(--md-primary) 88%, #ffffff));
+
+  /* 「primary 作为文字 / 图标 / 细线」的专用色。
+     为什么不能直接用 `--md-primary`：它映射到 `--vscode-button-background`，
+     在暗色主题里是很深的蓝（#0e639c），拿它当**文字色**画在深色底上只有 ~2.4:1，
+     远低于 4.5:1 的要求。而 `--vscode-textLink-foreground` 是 VS Code 自己保证
+     在亮/暗主题下都可读的强调色（亮 #006ab1 / 暗 #3794ff），所以：
+       - 「填充背景」→ `--md-primary` + `--md-on-primary`；
+       - 「文字 / 图标 / 描边」→ `--md-primary-text`。 */
+  --md-primary-text: var(--vscode-textLink-foreground, var(--md-primary));
+
+  /* M3 的 secondary / tertiary 角色：取 VS Code 主题自带的图表色（charts-*），
+     仍然跟随主题，只用于小面积点缀（IN/OUT 标签、工具 chip、思考块），
+     避免整屏只有“灰 + 蓝”两种色相。主题没定义 charts 色时回落到强调色。 */
+  --md-secondary: var(--vscode-charts-blue, var(--md-primary-text));
+  --md-secondary-container: color-mix(in srgb, var(--md-secondary) 14%, var(--md-surface));
+  --md-tertiary: var(--vscode-charts-purple, var(--md-primary-text));
+  --md-tertiary-container: color-mix(in srgb, var(--md-tertiary) 14%, var(--md-surface));
+
+  /* 表面（surface）与容器层级：M3 用**色阶**而不是只用阴影表达高低。
+     这里额外叠一层 4%~7% 的强调色（M3 的 surfaceTint 思路）：色相仍然来自用户主题的
+     link 色，不是写死的品牌色，但能让默认的 VS Code 灰调主题不再「死气沉沉」。
+     对比度不受影响（只染底色，不动文字颜色）。 */
+  --md-surface: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground, #6750a4) 5%,
+    var(--vscode-editor-background, #ffffff)
+  );
+  --md-surface-container: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground, #6750a4) 8%,
+    var(--vscode-editorWidget-background, var(--vscode-sideBar-background, #f3f3f3))
+  );
+  /* 「卡片 / 输入框 / 代码面」三种神色。
+     亮色下刻意**不染色**（直接用主题 editor 底色，也就是纯白）：
+     画布是带 5% tint 的淡蓝白，卡片是纯白 —— 白色浮起来，观感清爽；
+     暗色下反而要**提亮**才能看出层级（深色里越亮越“高”）。 */
+  --md-surface-card: var(--vscode-editor-background, #ffffff);
+  --md-surface-field: var(--vscode-editor-background, #ffffff);
+  /* 代码面亮色也是纯白（不再用灰底），靠 1px 描边和卡片区分 —— 用户反馈
+     “卡片里内容背景色还是灰的”；暗色仍然提亮一档（深色里需要亮度差）。 */
+  --md-surface-code: var(--vscode-editor-background, #ffffff);
+  /* 高一档容器。公式用「前景色 6%」而不是写死灰/白：
+     亮色主题前景是黑 → 混合后变暗（更灰）；暗色主题前景是白 → 混合后变亮。
+     同一条公式在两个主题下都得到「比容器更突出」的表面，不需要分支。 */
+  --md-surface-container-high: color-mix(in srgb, var(--vscode-foreground, #1d1b20) 6%, var(--md-surface-container));
+
+  /* 文字：正文只用 on-surface（= 主题前景色），不叠加半透明，保证对比度 */
+  --md-on-surface: var(--vscode-foreground, #1d1b20);
+  --md-on-surface-variant: var(--vscode-descriptionForeground, #49454f);
+
+  /* 描边：outline 用于控件边界，outline-variant 用于分隔线 */
+  --md-outline: var(--vscode-panel-border, color-mix(in srgb, var(--vscode-foreground, #1d1b20) 24%, transparent));
+  --md-outline-variant: color-mix(in srgb, var(--vscode-foreground, #1d1b20) 12%, transparent);
+
+  /* 错误 / 成功 / 警告（语义色，不依赖纯色区分状态时仍要配文字或图标） */
+  --md-error: var(--vscode-errorForeground, #b3261e);
+  --md-error-container: color-mix(in srgb, var(--md-error) 12%, var(--md-surface));
+  --md-on-error-container: var(--md-error);
+  --md-success: var(--vscode-testing-iconPassed, #388a34);
+  --md-warning: var(--vscode-editorWarning-foreground, #cca700);
+  /* 语义色当文字时同样需要压一档提高对比度（vs code 的颜色变量只保证图标可用） */
+  --md-success-text: color-mix(in srgb, var(--md-success) 75%, var(--md-on-surface));
+  --md-warning-text: color-mix(in srgb, var(--md-warning) 75%, var(--md-on-surface));
+
+  /* 遮罩（scrim）：对话框背后的压暗层，M3 规定 32% 黑，不做模糊 */
+  --md-scrim: rgba(0, 0, 0, 0.32);
+
+  /* ---- 形状（shape scale） ----
+     M3 的圆角是一套语义刻度，而不是随手写的 px：
+       sm=8px   chips / tag / 小控件
+       md=12px  按钮 / 输入框 / 列表项 / 卡片
+       lg=16px  浮层面板
+       xl=28px  对话框 */
+  --md-radius-sm: 8px;
+  --md-radius-md: 12px;
+  --md-radius-lg: 16px;
+  --md-radius-xl: 28px;
+  --md-radius-full: 999px;
+
+  /* ---- 高程（elevation） ----
+     M3 用低对比阴影 + surface 色阶共同表达层级；这里不放光晕、不放彩色阴影。 */
+  --md-elev-1: 0 1px 2px rgba(0, 0, 0, 0.1), 0 1px 3px 1px rgba(0, 0, 0, 0.06);
+  --md-elev-2: 0 1px 2px rgba(0, 0, 0, 0.12), 0 2px 6px 2px rgba(0, 0, 0, 0.08);
+  --md-elev-3: 0 4px 8px 3px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.12);
+
+  /* ---- 类型（type scale） ----
+     CSP 只允许 `font-src cspSource`，不能加载 Roboto，因此用系统字体栈。 */
+  --md-font: var(--vscode-font-family, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif);
+  --md-font-mono: var(--vscode-editor-font-family, ui-monospace, SFMono-Regular, Menlo, monospace);
+
+  /* 类型尺度整体比 M3 基线小一档（M3 基线是 11/12/14/16/22）：
+     本项目的宿主是 VS Code 侧边栏（200~500px 宽），13px 正文 + 14px label
+     行高在窄窗里换行频繁、观感孱肿。比例关系保持 M3 的层级差（+1/+2/+4…），
+     只是绝对尺寸回到「紧凑」：正文 13/18，比旧皮肤（13px / 1.45）略宽一点点。 */
+  --md-label-small: 10px; /* 组标题、badge */
+  --md-label-medium: 11px; /* 时间、状态、footer */
+  --md-body-medium: 13px; /* 正文、命令名 */
+  --md-title-medium: 15px; /* 卡片标题、面板标题 */
+  --md-headline-small: 20px; /* 空状态标题 */
+
+  /* ---- 动效（motion）----
+
+     M3 的 easing 是一套固定的曲线族，不要到处写 `ease` / `ease-in-out`：
+      - standard：最常见的元素移动（快出慢停）；
+      - standard-decelerate / accelerate：进场 / 退场专用；
+      - emphasized：面积较大或需要强调的过渡（对话框、面板）；
+      - emphasized-decelerate：进场（开场就快、尾段拖长，观感「稳」）；
+      - emphasized-accelerate：退场（先慢后快，观感「干脆」）；
+      - linear：持续旋转（loader）专用 —— 旋转用其他曲线会一顿一顿。
+
+     时长按 M3 的 duration scale（50/100/150/200/250/300/400/500）取值，
+     同时保留 `--md-dur-short/medium/long` 三个别名，避免全文件改名。 */
+  --md-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --md-ease-standard-decelerate: cubic-bezier(0, 0, 0, 1);
+  --md-ease-standard-accelerate: cubic-bezier(0.3, 0, 1, 1);
+  /* 历史值（= emphasized decelerate），保留以免既有动画观感变化 */
+  --md-ease-emphasized: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-ease-emphasized-decelerate: cubic-bezier(0.05, 0.7, 0.1, 1);
+  --md-ease-emphasized-accelerate: cubic-bezier(0.3, 0, 0.8, 0.15);
+  --md-ease-linear: linear;
+  /* 「呼吸」用的对称曲线：sine-in-out 的近似，循环动画用它才不会看出起止点 */
+  --md-ease-breathe: cubic-bezier(0.4, 0, 0.6, 1);
+
+  --md-dur-short1: 50ms;
+  --md-dur-short2: 100ms;
+  --md-dur-short3: 150ms;
+  --md-dur-short4: 200ms;
+  --md-dur-medium1: 250ms;
+  --md-dur-medium2: 300ms;
+  --md-dur-long1: 400ms;
+  --md-dur-long2: 500ms;
+  /* 循环动画的周期（不是过渡时长，单独命名避免误用） */
+  --md-dur-loop-breathe: 1600ms;
+  --md-dur-loop-spin: 800ms; /* 小圆环旋转：太快会糊成一团，太慢像卡住 */
+
+  /* 滚动条占位宽度（实宽滚动条，会被 `.messages` 的内容区让出来） */
+  --md-scrollbar-w: 10px;
+
+  /* 旧别名（历史代码大量引用，不要删） */
+  --md-dur-short: var(--md-dur-short2); /* 100ms */
+  --md-dur-medium: var(--md-dur-short4); /* 200ms */
+  --md-dur-long: var(--md-dur-medium2); /* 300ms */
+
+  /* ---- 交互状态层的统一不透明度（M3 state layer） ---- */
+  --md-state-hover: 0.08;
+  --md-state-focus: 0.12;
+  --md-state-pressed: 0.12;
+}
+
+/* 暗色主题：阴影在深色背景上几乎不可见，因此
+   1) 阴影稍微加深（仍保持低对比，不做光晕）；
+   2) 层级主要由 `--md-surface-container-high` 的提亮表达（见上面的 token 公式）。 */
+.vscode-dark {
+  --md-elev-1: 0 1px 2px rgba(0, 0, 0, 0.4), 0 1px 3px 1px rgba(0, 0, 0, 0.24);
+  --md-elev-2: 0 1px 2px rgba(0, 0, 0, 0.45), 0 2px 6px 2px rgba(0, 0, 0, 0.3);
+  --md-elev-3: 0 4px 8px 3px rgba(0, 0, 0, 0.4), 0 1px 3px rgba(0, 0, 0, 0.45);
+
+  /* 暗色主题的 VS Code 背景是**中性碳灰**（editor #1f1f1f / widget #252526）。
+     在灰底上只混 5% 强调色，肉眼几乎分辨不出，整屏仍然“死气沉沉”。
+     这里把浓度提到 9% / 13%，底色从“碳灰”变成“深钢蓝”，
+     和用户气泡 / 标签的蓝色连成一套（色相依旧来自主题的 link 色，不是写死品牌色）。 */
+  --md-surface: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground, #6750a4) 9%,
+    var(--vscode-editor-background, #1f1f1f)
+  );
+  --md-surface-container: color-mix(
+    in srgb,
+    var(--vscode-textLink-foreground, #6750a4) 13%,
+    var(--vscode-editorWidget-background, var(--vscode-sideBar-background, #252526))
+  );
+  /* 暗色：卡片 = 高一档容器，输入框 / 代码面 = 再高一档 */
+  --md-surface-card: var(--md-surface-container);
+  --md-surface-field: var(--md-surface-container-high);
+  --md-surface-code: var(--md-surface-container-high);
+}
+
+/* 亮色主题：阴影再收敛一点，避免「脏灰边」；描边加重保证边界可辨。 */
+.vscode-light {
+  --md-outline: var(--vscode-panel-border, color-mix(in srgb, var(--vscode-foreground, #000000) 28%, transparent));
+  --md-outline-variant: color-mix(in srgb, var(--vscode-foreground, #000000) 14%, transparent);
+}
+
+/* 高对比主题：禁用一切阴影与状态层（state layer 会让 1px 边框的边界变糊），
+   只用 1px 边框 + 纯前景色表达边界；surface 全部拉平到主题背景色。 */
+.vscode-high-contrast,
+.vscode-high-contrast-light {
+  --md-elev-1: none;
+  --md-elev-2: none;
+  --md-elev-3: none;
+  --md-surface: var(--vscode-editor-background);
+  --md-surface-container: var(--vscode-editor-background);
+  --md-surface-container-high: var(--vscode-editor-background);
+  --md-surface-card: var(--vscode-editor-background);
+  --md-surface-field: var(--vscode-editor-background);
+  --md-surface-code: var(--vscode-editor-background);
+  /* 高对比只允许前景色，图表色 / 染色一律拉平 */
+  --md-secondary: var(--vscode-foreground);
+  --md-tertiary: var(--vscode-foreground);
+  --md-primary-container: var(--vscode-editor-background);
+  --md-secondary-container: var(--vscode-editor-background);
+  --md-tertiary-container: var(--vscode-editor-background);
+  --md-error-container: var(--vscode-editor-background);
+  --md-outline: var(--vscode-contrastBorder, var(--vscode-foreground));
+  --md-outline-variant: var(--vscode-contrastBorder, var(--vscode-foreground));
+  /* 高对比下仍然需要压暗背景：透明 scrim 会让对话框后的文字穿过来，可读性反而变差 */
+  --md-scrim: rgba(0, 0, 0, 0.5);
+  /* 状态层总开关：高对比下必须完全关闭（12% 的覆盖会把 1px 边框的边界变糊） */
+  --md-state-hover: 0;
+  --md-state-focus: 0;
+  --md-state-pressed: 0;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  /* M3 类型尺度：body-medium 13px / 行高 18px / 字距 0.2px。
+     不再用 `--vscode-font-size` 的随主题字号：M3 的排版节奏依赖固定比例，
+     混用会让 label / title / body 的层级关系错位。 */
+  font-family: var(--md-font);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.2px;
+  color: var(--md-on-surface);
+  background: var(--md-surface);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* ==========================================================================
+   2. 交互状态层（state layer）—— M3 交互的核心
+   ==========================================================================
+   M3 不用「抬升 + 光晕」表达 hover，而是在控件**内部**铺一层当前色的
+   半透明覆盖：hover 8% / focus 12% / pressed 12%。
+
+   实现要点：
+     - `::after` 绝对定位铺满 + `border-radius: inherit`，因此圆角按钮的
+       覆盖层不会溢出；
+     - `pointer-events: none`，保证点击命中原始元素（子按钮照样可点）；
+     - 只过渡 `opacity`（100ms standard），GPU 友好，不做布局动画；
+     - 高对比主题下整体关掉（见文件末尾 `.vscode-high-contrast` 规则）。
+
+   `.md-interactive` 是给新模板用的工具类；下面 `:is(...)` 列表把同一套状态层
+   应用到既有 class，这样两套 UI 的模板一句都不用改。 */
+.md-interactive,
+:is(
+  .icon-btn,
+  .bar-icon,
+  .msg-action-btn,
+  .pill-toggle,
+  .select-trigger,
+  .dropdown-row,
+  .mention-item,
+  .tree-row,
+  .tree-btn,
+  .history-row,
+  .history-del,
+  .changed-item,
+  .changed-toggle,
+  .queue-clear,
+  .perm-option,
+  .perm-toggle,
+  .tool-header,
+  .tool-diff,
+  .btn-secondary,
+  .btn-allow,
+  .btn-deny,
+  .btn-danger,
+  .btn-always,
+  .confirm-go,
+  .send-btn,
+  .jump-bottom,
+  .ctx-meter,
+  .tab-close,
+  .tab-new,
+  .tab-label
+) {
+  position: relative;
+}
+
+.md-interactive::after,
+:is(
+  .icon-btn,
+  .bar-icon,
+  .msg-action-btn,
+  .pill-toggle,
+  .select-trigger,
+  .dropdown-row,
+  .mention-item,
+  .tree-row,
+  .tree-btn,
+  .history-row,
+  .history-del,
+  .changed-item,
+  .changed-toggle,
+  .queue-clear,
+  .perm-option,
+  .perm-toggle,
+  .tool-header,
+  .tool-diff,
+  .btn-secondary,
+  .btn-allow,
+  .btn-deny,
+  .btn-danger,
+  .btn-always,
+  .confirm-go,
+  .send-btn,
+  .jump-bottom,
+  .ctx-meter,
+  .tab-close,
+  .tab-new,
+  .tab-label
+)::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  /* currentColor：按钮底色是 primary 时用白字色叠加，透明底时用文字色叠加，
+     语义上正好是 M3 的「on-* 颜色叠加」 */
+  background: currentColor;
+  opacity: 0;
+  transition: opacity var(--md-dur-short) var(--md-ease-standard);
+  pointer-events: none;
+}
+
+.md-interactive:hover::after,
+:is(.icon-btn, .bar-icon, .msg-action-btn, .pill-toggle, .dropdown-row, .mention-item, .tree-row, .tree-btn, .history-row, .history-del, .changed-item, .changed-toggle, .queue-clear, .perm-option, .perm-toggle, .tool-header, .tool-diff, .btn-secondary, .btn-allow, .btn-deny, .btn-danger, .btn-always, .confirm-go, .send-btn, .jump-bottom, .ctx-meter, .tab-close, .tab-new, .tab-label):hover::after {
+  opacity: var(--md-state-hover);
+}
+
+.md-interactive:focus-visible::after,
+:is(.icon-btn, .bar-icon, .msg-action-btn, .pill-toggle, .dropdown-row, .mention-item, .tree-row, .tree-btn, .history-row, .history-del, .changed-item, .changed-toggle, .queue-clear, .perm-option, .perm-toggle, .tool-header, .tool-diff, .btn-secondary, .btn-allow, .btn-deny, .btn-danger, .btn-always, .confirm-go, .send-btn, .jump-bottom, .ctx-meter, .tab-close, .tab-new, .tab-label):focus-visible::after {
+  opacity: var(--md-state-focus);
+}
+
+.md-interactive:active::after,
+:is(.icon-btn, .bar-icon, .msg-action-btn, .pill-toggle, .dropdown-row, .mention-item, .tree-row, .tree-btn, .history-row, .history-del, .changed-item, .changed-toggle, .queue-clear, .perm-option, .perm-toggle, .tool-header, .tool-diff, .btn-secondary, .btn-allow, .btn-deny, .btn-danger, .btn-always, .confirm-go, .send-btn, .jump-bottom, .ctx-meter, .tab-close, .tab-new, .tab-label):active::after {
+  opacity: var(--md-state-pressed);
+}
+
+/* ---- state layer 的圆角对齐 ----
+   `.md-interactive::after` 用的是 `border-radius: inherit`，也就是**取宿主自己的圆角**。
+   如果宿主自己没有设置 `border-radius`，算出来的就是 0 —— hover 高亮变成一个直角矩形，
+   在圆角容器里四个角会戳出来，看起来就是「悬浮的阴影/高亮没对齐」（用户截图反馈）。
+
+   所以凡是落在 state layer 组里、而自身又没写圆角的元素，都要在这里补上。 */
+.mention-item {
+  /* 菜单项：菜单本体是 12px 圆角，行内高亮用 8px 才不会在首/末行戳出圆角 */
+  border-radius: var(--md-radius-sm);
+}
+
+.tab-label {
+  /* 并行会话 tab 的文字标签：跟随 tab 胶囊自身的圆角 */
+  border-radius: inherit;
+}
+
+/* 模型 / 思考 / 权限这类下拉 pill：hover 用**整块 pill** 做 state layer。
+   之前挂在内层 `.select-trigger` 上，而 trigger 自身没有圆角 → 高亮是直角矩形，
+   与 pill 的圆角边框明显错位；挂到 pill 上之后圆角自然等于 pill 的圆角，
+   语义也更对（整块 pill 都可点）。 */
+.select-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: currentColor;
+  opacity: 0;
+  transition: opacity var(--md-dur-short) var(--md-ease-standard);
+  pointer-events: none;
+}
+
+.select-pill:hover::after {
+  opacity: var(--md-state-hover);
+}
+.select-pill:focus-within::after {
+  opacity: var(--md-state-focus);
+}
+.select-pill:active::after {
+  opacity: var(--md-state-pressed);
+}
+
+/* 统一的键盘焦点环：2px primary + 2px offset（P2）。
+   只对 `:focus-visible` 生效，鼠标点击不会出现难看的外圈。 */
+:is(button, input, textarea, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--md-primary);
+  outline-offset: 2px;
+}
+
+/* M3 的滚动条：细、全圆角、中性色 40%，hover 才加深。 */
+/* 滚动条是**实宽**（不是 overlay）：下面 `.float-user` 计算右侧留白时要减掉它，
+   所以宽度抽成 token，避免两处各写一个 10px 后失同步。 */
+::-webkit-scrollbar {
+  width: var(--md-scrollbar-w);
+  height: var(--md-scrollbar-w);
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--md-on-surface-variant) 40%, transparent);
+  border-radius: var(--md-radius-full);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--md-on-surface-variant) 60%, transparent);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.app {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+}
+
+/* ---- session history floating popup ---- */
+
+/* 历史面板的透明遮罩:点弹层外任意处关闭(z-index 在弹层 30 之下) */
+.history-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 29;
+  background: transparent;
+}
+
+/**
+ * 会话历史浮层 —— 与工具条面板（.session-tree / .flags-panel）**同一套视觉语言**：
+ * 同样的位置、widget 背景 / 边框 / 圆角 / 阴影。
+ *
+ * 但尺寸**刻意更小**：它只是一个“挑一个会话”的选择器，不需要整宽大卡片
+ * （用户反馈整宽版本太大）。右对齐、360px 宽、40vh 高，列表内部滚动。
+ */
+.history-pop {
+  position: absolute;
+  top: 44px;
+  /* 只占右侧一块，不铺满整列 */
+  left: auto;
+  right: 12px;
+  width: min(360px, calc(100% - 24px));
+  max-height: min(40vh, 360px);
+  display: flex;
+  flex-direction: column;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.12);
+  /* 高于 .panel-backdrop(30)，避免点浮层自己被当成“点空白”而关闭 */
+  z-index: 31;
+  overflow: hidden;
+}
+.history-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+}
+.history-search-icon {
+  color: var(--vscode-descriptionForeground);
+}
+.history-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: var(--vscode-foreground);
+  font-family: inherit;
+  font-size: inherit;
+}
+.history-input::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+.history-list {
+  overflow-y: auto;
+  padding: 4px;
+}
+.history-empty {
+  color: var(--vscode-descriptionForeground);
+  padding: 10px;
+  font-size: 0.9em;
+}
+.history-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+/**
+ * 会话历史的「选中行」与会话树的「当前行」用同一套语言。
+ *
+ * 原来是 VS Code 列表那套实色高亮（`list-activeSelectionBackground` + 白字），
+ * 而会话树用的是「淡主色底 + 左侧色条」—— 两个面板并排看像两套 UI。
+ * 统一到 M3 的淡色层级：底色 18% + 左侧 3px 实色条 + 加粗，
+ * 文字仍用前景色（实色底 + 白字在浅色主题下太重，也会压掉时间戳的层次）。
+ */
+.history-row.selected {
+  background: color-mix(in srgb, var(--md-primary-text) 18%, transparent);
+  box-shadow: inset 3px 0 0 var(--md-primary-text);
+  color: var(--md-on-surface);
+  font-weight: 600;
+}
+.history-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+.history-time {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+  flex-shrink: 0;
+}
+.history-row.selected .history-time {
+  color: inherit;
+  opacity: 0.8;
+}
+.history-del {
+  background: transparent;
+  border: none;
+  color: inherit;
+  opacity: 0;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+.history-row:hover .history-del,
+.history-row.selected .history-del {
+  opacity: 0.7;
+}
+.history-del:hover {
+  opacity: 1;
+}
+
+.spacer {
+  flex: 1;
+}
+
+button {
+  font-family: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--vscode-scrollbarSlider-background);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--vscode-scrollbarSlider-hoverBackground);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---- header ---- */
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, transparent));
+  flex-shrink: 0;
+}
+
+.header-title {
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.header-model {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+  flex-shrink: 0;
+}
+.dot-idle {
+  background: var(--vscode-testing-iconPassed, #388a34);
+}
+.dot-running,
+.dot-starting {
+  background: var(--vscode-progressBar-background, #0e70c0);
+  animation: pulse var(--md-dur-loop-breathe) var(--md-ease-breathe) infinite;
+}
+.dot-error,
+.dot-missing {
+  background: var(--vscode-errorForeground, #f48771);
+}
+
+/* 「呼吸」：M3 没有「缩放脉冲」这种表达，持续状态用**透明度呼吸**最接近
+   Material 的 loading 语义（表面微微明暗起伏，不改变形状、不抢注意力）。
+
+   50% 处取 0.4（而不是 0.35）：低于 0.4 时在暗色主题下几乎看不见，
+   点状指示器会「消失—出现」，反而像故障。 */
+@keyframes pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+.icon-btn {
+  background: transparent;
+  border: none;
+  color: var(--vscode-descriptionForeground);
+  padding: 3px 6px;
+  border-radius: 6px;
+  line-height: 1;
+}
+.icon-btn:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.2));
+  color: var(--vscode-foreground);
+}
+
+/* unified custom select pill (model / thinking / permission / folder / steering) */
+.select-pill {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  /* 去掉了向下箭头(⌄),左右内边距对称一点才不会显得缺一块 */
+  padding: 0 9px;
+  /* no percentage cap: inside small wrappers it collapsed to zero width */
+  max-width: none;
+}
+.select-pill:focus-within {
+  border-color: var(--vscode-focusBorder);
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 8%, transparent);
+}
+.select-pill.select-bare {
+  background: transparent;
+  border-color: transparent;
+  padding-left: 2px;
+}
+.select-pill.select-bare:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+.select-trigger {
+  appearance: none;
+  -webkit-appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: inherit;
+  font-family: inherit;
+  font-size: 0.8em;
+  padding: 3px 0;
+  cursor: pointer;
+  min-width: 0;
+}
+.select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+/* custom dropdown: same visual language as the history/search popups */
+.dropdown-menu {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 5px);
+  z-index: 40;
+  min-width: 100%;
+  width: max-content;
+  max-width: 340px;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
+  padding: 4px;
+}
+.dropdown-menu.drop-down {
+  bottom: auto;
+  top: calc(100% + 5px);
+}
+/* right-side trigger: anchor the menu to the right edge so it stays in-panel */
+.perm-wrap .dropdown-menu {
+  left: auto;
+  right: 0;
+}
+.dropdown-row {
+  display: block;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  padding: 5px 10px;
+  border-radius: 6px;
+  font-size: 0.85em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dropdown-row:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+.dropdown-row.selected {
+  background: var(--vscode-list-activeSelectionBackground, var(--vscode-focusBorder));
+  color: var(--vscode-list-activeSelectionForeground, #fff);
+}
+.pill-toggle {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  border: none;
+  border-radius: 12px;
+  font-size: 0.78em;
+  padding: 3px 8px;
+}
+.pill-toggle.active {
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.18));
+  color: var(--vscode-badge-foreground, var(--vscode-foreground));
+}
+.pill-toggle:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+
+/* ---- banner ---- */
+
+.banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  background: var(--vscode-inputValidation-infoBackground, rgba(128, 128, 128, 0.1));
+  border-bottom: 1px solid var(--vscode-panel-border, transparent);
+  font-size: 0.95em;
+  flex-shrink: 0;
+}
+.banner-error {
+  background: var(--vscode-inputValidation-errorBackground, rgba(244, 135, 113, 0.1));
+}
+.banner button {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: none;
+  padding: 2px 10px;
+  border-radius: 5px;
+}
+
+/* ---- timeline ---- */
+
+/* 消息区外壳:给“跳到最新”按钮提供定位基准(只覆盖消息区,不包含输入框) */
+.messages-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.messages {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* left inset keeps the rail off the panel edge */
+  padding: 12px 16px 6px 24px;
+}
+
+/* sticky user-prompt card (click jumps to the in-flow anchor) */
+.float-user {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  border-radius: 10px;
+  padding: 8px 11px;
+  margin: 0 0 10px;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.float-user:hover {
+  border-color: var(--vscode-focusBorder);
+}
+.float-time {
+  float: right;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.8em;
+  margin-left: 8px;
+}
+.float-text {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.user-card {
+  scroll-margin-top: 70px;
+}
+.user-card.flash {
+  animation: flashbg var(--md-dur-medium2) var(--md-ease-emphasized-decelerate);
+}
+@keyframes flashbg {
+  0% {
+    background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 22%, transparent);
+  }
+  100% {
+    background: var(--vscode-editor-background, var(--vscode-input-background));
+  }
+}
+
+.empty {
+  color: var(--vscode-descriptionForeground);
+  text-align: center;
+  margin-top: 48px;
+  line-height: 1.6;
+}
+
+/* turns: separate rail segments + generous gap between conversation rounds */
+.turn + .turn {
+  margin-top: 22px;
+}
+/* Rail caps apply ONLY at turn boundaries (direct children of .turn), not at
+   every assistant-msg wrapper edge — otherwise inter-message rails break. */
+.turn > .tl-row:first-child .tl-rail::before,
+.turn > .assistant-msg:first-child .tl-row:first-child .tl-rail::before {
+  top: 6px;
+}
+.turn > .tl-row:first-child:has(.user-card) .tl-rail::before {
+  top: 15px;
+}
+.turn > .tl-row:last-child .tl-rail::before,
+.turn > .assistant-msg:last-child .tl-row:last-child .tl-rail::before {
+  bottom: auto;
+  height: 9px;
+}
+.turn > .tl-row:first-child:last-child .tl-rail::before {
+  display: none;
+}
+/* turn-final answer: dot only, no rail line at all */
+.tl-rail.rail-start::before {
+  display: none;
+}
+/* last process row: line stops at its dot */
+.tl-rail.rail-end::before {
+  bottom: auto;
+  height: 9px;
+}
+
+.tl-row {
+  display: flex;
+  gap: 10px;
+}
+
+.tl-rail {
+  position: relative;
+  width: 14px;
+  flex-shrink: 0;
+}
+.tl-rail::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+}
+.tl-dot {
+  position: absolute;
+  left: 3.5px;
+  /* center on the first text line (13px * 1.45 / 2 ≈ 9.4) */
+  top: 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vscode-descriptionForeground);
+}
+/* user card has 9px padding — dot follows its first line */
+.tl-row:has(.user-card) .tl-dot {
+  top: 15px;
+}
+.rail-user .tl-dot {
+  background: var(--vscode-focusBorder, #007fd4);
+}
+.rail-ok .tl-dot {
+  background: var(--vscode-testing-iconPassed, #388a34);
+}
+.rail-error .tl-dot {
+  background: var(--vscode-errorForeground, #f48771);
+}
+.rail-running .tl-dot {
+  background: var(--vscode-progressBar-background, #0e70c0);
+  animation: pulse var(--md-dur-loop-breathe) var(--md-ease-breathe) infinite;
+}
+.rail-warn .tl-dot {
+  background: var(--vscode-editorWarning-foreground, #cca700);
+}
+.rail-muted .tl-dot {
+  background: color-mix(in srgb, var(--vscode-descriptionForeground) 55%, transparent);
+}
+
+.tl-content {
+  flex: 1;
+  min-width: 0;
+  /**
+   * `display: flow-root` 建一个 BFC，阻止子元素的 margin **塌陷到这一层之外**。
+   *
+   * 踩坑：`.tool-card` 有 `margin: 6px 0`。`.tl-content` 原来是普通 block，
+   * 那 12px 会塌陷出去 —— `.tl-row` 的盒子高度里不含它，
+   * 而 `.tl-rail` 是 flex 子项、高度跟着 `.tl-row` 走，于是**每一行的轨道都短 12px**：
+   * 行与行之间露出一段没有竖线的空隙（用户截图里的“时间线中间断开”）。
+   * 顺带把 `.row-time` 的 `float: right` 也包含进来了。
+   */
+  display: flow-root;
+}
+
+/* right-aligned timestamp on final answer rows (float: inline text avoids it) */
+.row-time {
+  float: right;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.8em;
+  margin-left: 8px;
+  line-height: 1.6;
+}
+/* user row: own right-aligned line above the card (float would overlap the
+   card's block box / background) */
+.row-head {
+  display: flex;
+  justify-content: flex-end;
+}
+.row-time-static {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.8em;
+  line-height: 1.6;
+  margin-bottom: 2px;
+}
+.turn > .tl-row:last-child .tl-content,
+.turn > .assistant-msg:last-child .tl-row:last-child .tl-content {
+  padding-bottom: 0 !important;
+}
+
+/* user message: bordered card on canvas */
+.user-card {
+  border: 1px solid var(--vscode-input-border, var(--vscode-panel-border, rgba(128, 128, 128, 0.35)));
+  border-radius: 10px;
+  padding: 9px 12px;
+  background: var(--vscode-editor-background, var(--vscode-input-background));
+}
+.user-text {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+  line-height: 1.5;
+}
+
+/* thinking: muted collapsible row */
+.thought {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+}
+.thought summary {
+  cursor: pointer;
+  list-style: none;
+}
+.thought-live {
+  animation: pulse var(--md-dur-loop-breathe) var(--md-ease-breathe) infinite;
+  color: var(--vscode-progressBar-background, #0e70c0);
+}
+/* ---- 折叠区的展开动画（思考块 / 工具卡共用）----
+   用 `grid-template-rows: 0fr → 1fr` 过渡高度：这是目前唯一能"动画到内容自然高度"
+   且不需要 JS 量 scrollHeight 的做法（`max-height` 到固定值的缓动是假的，
+   内容短时会显得很慢、内容长时又不够）。
+
+   曲线按 M3：展开用 emphasized-decelerate（开场快、尾段缓，观感"稳"），
+   收起用 emphasized-accelerate（先慢后快，观感"干脆"），
+   所以两条 transition 分开声明 —— 收起时要更短更快。 */
+.thought-body,
+.tool-body-wrap {
+  display: grid;
+  /**
+   * 必须是 `minmax(0, 0fr)`，不能只写 `0fr`。
+   *
+   * `0fr` 的隐含最小值是 `auto`（等价于 `minmax(auto, 0fr)`）——
+   * grid 行会被子元素的**最小内容高度**撑开。实测：工具卡收起状态下
+   * `.tool-body-wrap` 仍有 6px（`.io-card` 的边框 + padding 贡献），
+   * 于是卡片下方凭空多 6px，看起来「上下留白不一致」。
+   * 写 `minmax(0, ...)` 才是真正的 0。
+   */
+  grid-template-rows: minmax(0, 0fr);
+  transition: grid-template-rows var(--md-dur-medium2) var(--md-ease-emphasized-decelerate);
+}
+
+.thought.open .thought-body,
+.tool-body-wrap.open {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* 收起方向：更短 + accelerate 曲线 */
+.thought:not(.open) .thought-body,
+.tool-body-wrap:not(.open) {
+  transition: grid-template-rows var(--md-dur-short4) var(--md-ease-emphasized-accelerate);
+}
+
+/* 0fr 时内容必须被裁剪，否则会溢出到下面的消息上；min-height: 0 是 grid 的必需项 */
+.thought-body > *,
+.tool-body-wrap > * {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* 内容本身再淡入一次：纯高度过渡会让内容"被揭开"，加一层透明度更接近 M3 的 fade-through */
+.thought-body-inner,
+.tool-body {
+  opacity: 0;
+  transition: opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+
+.thought.open .thought-body-inner,
+.tool-body-wrap.open .tool-body {
+  opacity: 1;
+  transition-delay: 80ms;
+}
+
+.thought pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  /* 高度上限见皮肤段：现在不设上限（点开后全显示） */
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-left: 2px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.3));
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.95em;
+}
+
+.msg-error {
+  color: var(--vscode-errorForeground);
+  padding: 4px 8px;
+  border-left: 3px solid var(--vscode-errorForeground);
+  background: var(--vscode-inputValidation-errorBackground, rgba(244, 135, 113, 0.08));
+  border-radius: 4px;
+}
+.msg-note {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+}
+
+.cursor {
+  /* 文本插入点的闪烁节奏（≈1.2s）不套循环 token：它要和系统光标观感接近 */
+  animation: pulse 1200ms var(--md-ease-breathe) infinite;
+  color: var(--vscode-progressBar-background, #0e70c0);
+}
+
+.working {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  padding: 2px 0 10px 24px;
+}
+/**
+ * 「pi is working…」前面的三个点。
+ *
+ * 演进：呼吸圆点 → 环 + 旋转（被误填成实心，看不出在转）→ 单点变形+换色
+ * → 现在这版：**三个颜色不同的点依次跳动**。
+ *
+ * 为什么换成三个：单点无论怎么变形，节奏只有一条时间线，看着闷；
+ * 三个点错开相位，读起来是"有东西在持续产出"，也更接近聊天气泡里的输入提示。
+ * 颜色取 primary / tertiary / secondary —— 主题切换时自动跟随，
+ * 高对比主题下退化成同一个前景色也仍然可读。
+ */
+.working-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.working-dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  /* 只动 transform + opacity，不触发布局 */
+  animation: working-dot var(--md-dur-loop-breathe) var(--md-ease-standard) infinite;
+}
+.working-dots i:nth-child(1) {
+  background: var(--md-primary-text);
+}
+.working-dots i:nth-child(2) {
+  background: var(--md-tertiary);
+  animation-delay: calc(var(--md-dur-loop-breathe) / 6);
+}
+.working-dots i:nth-child(3) {
+  /* 第一个点和 `--md-primary-text` 同色系、`--md-secondary` 也是蓝（charts-blue），
+     三个都蓝就分不出"依次"了 —— 第三个改用语义色里的绿，色相拉开。 */
+  background: var(--md-success);
+  animation-delay: calc(var(--md-dur-loop-breathe) / 3);
+}
+
+/**
+ * 一个周期里只跳一次、剩下约 60% 时间静止 —— 三个点错开 1/6 周期后，
+ * 视觉上是"依次弹一下然后一起停"，比匀速上下摆更像呼吸节奏。
+ */
+@keyframes working-dot {
+  0%,
+  40%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.55;
+  }
+  20% {
+    transform: translateY(-4px);
+    opacity: 1;
+  }
+}
+
+/* 旋转：只动 transform，GPU 友好；配合 linear 才是匀速转 */
+
+
+/* hover action row under assistant messages (copy response) */
+.assistant-msg .msg-actions {
+  display: flex;
+  gap: 4px;
+  /**
+   * 曾经是 -6px：那时按钮是 18px 的小块，上移一点能贴近正文。
+   * 现在按钮是 28px 的圆形 icon button（hover 时还有一圈 state layer 背景），
+   * 负 margin 会让它的上半圈压到正文上（用户截图：文字和按钮背景叠在一起）。
+   * 改成 +2px，给圆形按钮留出完整的视觉边界。
+   *
+   * ⚠️ 左边距是 **0**：这一行现在渲染在 `.tl-content` **里面**（紧跟最后一段正文），
+   * 缩进已经由 `.tl-row` 的 flex（rail 14px + gap 10px）给出了。
+   * 原来它挂在 `.assistant-msg` 末尾、和 `.tl-row` 平级，才需要补 24px；
+   * 现在再写 24px 就是双重缩进。
+   *
+   * 顺带：`::after` 补线的 `left: -18px` 不用改 ——
+   * 左边距从 24 变成 0 的同时，容器左边缘也从 `.tl-row` 左移到了 rail 右侧（同样 24px），
+   * 算下来落点还是 rail 线所在的 6px。
+   */
+  margin: 2px 0 0;
+  /* 给下面的连线 ::after 做定位基准 */
+  position: relative;
+}
+/**
+ * 淡入只作用在**按钮**上，不能给 `.msg-actions` 整体加 `opacity`。
+ *
+ * 踩坑：这里原本是 `.msg-actions { opacity: 0 }`，而补轨道的 `::after` 是它的伪元素
+ * —— 伪元素会继承父元素的 opacity，于是补的那段竖线**永远不可见**，
+ * 时间线在每条消息底部断开一截（只有 hover 时才接上）。
+ * 现在把 opacity 下移到子元素：按钮仍然淡入，补线常显。
+ */
+.assistant-msg .msg-actions > * {
+  opacity: 0;
+  transition: opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+/* 这条 hover 操作行虽然 opacity:0,但它占高度,会把时间线轨道撑出一道缺口。
+   这里补一段竖线把缺口接上(与 .tl-rail::before 完全同色同 x):
+   - .msg-actions 左边是 24px(content 缩进),rail 线在 6px,所以相对位移是 -18px;
+   - margin-top:-6px 的那 6px 也算进来,所以 top:-6px。
+   下面两类情况故意不接:
+   - .no-tail:这条消息最后一行是「线截断」(过程→最终回答的断口);
+   - :last-child:turn 的最后一条消息,它的轨道已经按 turn 边界封了尾。 */
+.assistant-msg:not(.no-tail):not(:last-child) .msg-actions::after {
+  content: "";
+  position: absolute;
+  left: -18px;
+  /* 与 `.msg-actions` 的 margin-top 保持相反数：这里 2px → -2px，
+     否则竖线会把上方 8px 的空白也画上，轨道看起来"多长了一截"。 */
+  top: -2px;
+  bottom: 0;
+  width: 1px;
+  background: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+}
+.assistant-msg:hover .msg-actions > * {
+  opacity: 1;
+}
+.user-card .msg-actions {
+  margin: 4px 0 0;
+}
+.user-card .msg-actions > * {
+  opacity: 0;
+  transition: opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+.user-card:hover .msg-actions > * {
+  opacity: 1;
+}
+.msg-action-btn {
+  background: transparent;
+  border: none;
+  color: var(--vscode-descriptionForeground);
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 0.95em;
+  line-height: 1;
+}
+.msg-action-btn:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+  color: var(--vscode-foreground);
+}
+
+/* ---- markdown ---- */
+
+.markdown {
+  /* rendered output reads one step smaller than chrome/UI text */
+  font-size: 0.92em;
+  line-height: 1.5;
+}
+.markdown p {
+  margin: 0.4em 0;
+}
+.markdown h1,
+.markdown h2,
+.markdown h3 {
+  margin: 0.8em 0 0.35em;
+  line-height: 1.3;
+  font-weight: 600;
+}
+.markdown h1 {
+  font-size: 1.5em;
+}
+.markdown h2 {
+  font-size: 1.3em;
+}
+.markdown h3 {
+  font-size: 1.12em;
+}
+.markdown > :first-child {
+  margin-top: 0;
+}
+.markdown pre {
+  background: color-mix(in srgb, var(--vscode-foreground) 4%, transparent);
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.22));
+  padding: 10px 12px;
+  border-radius: 8px;
+  overflow-x: auto;
+  line-height: 1.55;
+}
+.markdown code {
+  font-family: var(--vscode-editor-font-family, monospace);
+  /* relative to markdown base, NOT the editor font size (can be 16px+) */
+  font-size: 0.95em;
+  /* explicit neutral code color: never inherit theme accent/red token colors */
+  color: var(--vscode-foreground);
+}
+.markdown pre code {
+  line-height: 1.45;
+}
+.markdown :not(pre) > code {
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+  padding: 2px 5px;
+  border-radius: 4px;
+  font-size: 1em;
+  font-weight: 400;
+}
+/* VSCode markdown-preview convention: red code spans in light, warm in dark.
+   Webview body carries vscode-light / vscode-dark / vscode-high-contrast. */
+.vscode-light .markdown :not(pre) > code {
+  color: #a31515;
+}
+.vscode-dark .markdown :not(pre) > code {
+  color: #ce9178;
+}
+.vscode-high-contrast .markdown :not(pre) > code,
+.vscode-high-contrast-light .markdown :not(pre) > code {
+  color: var(--vscode-foreground);
+}
+.markdown a {
+  color: var(--vscode-textLink-foreground);
+  text-decoration: underline;
+}
+.markdown ul,
+.markdown ol {
+  padding-left: 24px;
+  margin: 0.4em 0;
+}
+.markdown li {
+  margin: 0.25em 0;
+}
+.markdown li::marker {
+  color: var(--vscode-descriptionForeground);
+}
+.markdown table {
+  border-collapse: collapse;
+  margin: 0.7em 0;
+}
+.markdown th,
+.markdown td {
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  padding: 4px 10px;
+  line-height: 1.4;
+}
+.markdown th {
+  background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+  font-weight: 600;
+}
+.markdown blockquote {
+  margin: 0.5em 0;
+  padding: 2px 10px;
+  border-left: 3px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+  color: var(--vscode-descriptionForeground);
+}
+.markdown hr {
+  border: none;
+  border-top: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
+  margin: 0.8em 0;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-built_in {
+  color: var(--vscode-symbolIcon-keywordForeground, #569cd6);
+}
+.hljs-string,
+.hljs-attr {
+  color: var(--vscode-symbolIcon-stringForeground, #ce9178);
+}
+.hljs-number,
+.hljs-literal {
+  color: var(--vscode-symbolIcon-numberForeground, #b5cea8);
+}
+.hljs-comment {
+  color: var(--vscode-symbolIcon-commentForeground, #6a9955);
+}
+.hljs-title,
+.hljs-function {
+  color: var(--vscode-symbolIcon-functionForeground, #dcdcaa);
+}
+.hljs-type,
+.hljs-class {
+  color: var(--vscode-symbolIcon-classForeground, #4ec9b0);
+}
+
+/* ---- tool rows: plain header + IN/OUT boxes ---- */
+
+.tool-card {
+  margin: 0;
+}
+.tool-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  cursor: pointer;
+}
+.tool-header:hover .tool-name {
+  text-decoration: underline;
+}
+.tool-name {
+  font-weight: 600;
+  font-size: 0.95em;
+  flex-shrink: 0;
+}
+.tool-file {
+  background: transparent;
+  border: none;
+  color: var(--vscode-textLink-foreground);
+  padding: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: underline;
+}
+.tool-summary {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.92em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.tool-status {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+  flex-shrink: 0;
+}
+.status-running {
+  color: var(--vscode-progressBar-background, #0e70c0);
+}
+.status-error {
+  color: var(--vscode-errorForeground);
+}
+.tool-diff {
+  background: var(--vscode-button-secondaryBackground, rgba(128, 128, 128, 0.2));
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border: none;
+  border-radius: 5px;
+  padding: 1px 9px;
+  font-size: 0.85em;
+  flex-shrink: 0;
+}
+.tool-diff:hover {
+  background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.3));
+}
+.tool-undo {
+  color: var(--vscode-editorWarning-foreground, #cca700);
+}
+.tool-caret {
+  color: var(--vscode-descriptionForeground);
+  flex-shrink: 0;
+}
+
+.tool-body {
+  padding: 4px 0 2px;
+}
+/* single card, two sections: IN label inline, OUT label above */
+.io-card {
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  border-radius: 8px;
+  margin: 6px 0;
+  overflow: hidden;
+  /* IN section reads white (editor bg), OUT tinted gray on top of it */
+  background: var(--vscode-editor-background, var(--vscode-input-background));
+}
+.io-in {
+  display: flex;
+  gap: 18px;
+  padding: 8px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+}
+.io-out {
+  display: flex;
+  gap: 18px;
+  padding: 8px 10px;
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, var(--vscode-editor-background, #fff));
+}
+.io-label {
+  /* fixed column so IN and OUT content align vertically */
+  width: 32px;
+  font-size: 0.68em;
+  font-weight: 600;
+  letter-spacing: 0.09em;
+  color: var(--vscode-descriptionForeground);
+}
+.io-in .io-label {
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.io-out .io-label {
+  flex-shrink: 0;
+  padding-top: 2px;
+}
+.io-out .io-pre,
+.io-out .tool-empty {
+  flex: 1;
+  min-width: 0;
+}
+.io-pre {
+  margin: 0;
+  padding: 0;
+  font-family: var(--vscode-editor-font-family, monospace);
+  /* relative to UI base, NOT editor font size (can be 16px+) */
+  font-size: 0.92em;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.io-in .io-pre {
+  flex: 1;
+  min-width: 0;
+  max-height: 200px;
+}
+.tool-empty {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+}
+
+/* ---- permission ---- */
+
+/* permission card: neutral surface, warning only on the icon */
+/* ---- permission card (M3 dialog modal) ---- */
+
+/* 居中遮罩:权限必须回答,所以点击遮罩不关闭(只用 Esc / 选项)。
+   Material 3：遮罩用 32% 的 scrim，**不做模糊**（模糊在窄面板上每帧重绘，
+   且和 M3 的「纯色压暗」不符）。真实值由末尾 M3 小节的 `--md-scrim` 覆盖。 */
+.perm-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--vscode-editor-background, #fff) 55%, transparent);
+}
+
+/* 卡片用编辑器的浮层色(widget)而不是土黄色:跟主题一致、不抢眼,
+   只靠细边 + 阴影和背后的聊天区区分开。 */
+.permission {
+  margin: 0;
+  padding: 13px 14px 11px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+  border-radius: 12px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background, #fff));
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26), 0 2px 6px rgba(0, 0, 0, 0.12);
+  flex-shrink: 0;
+}
+/* 危险操作(undo / 删除确认)只加一道左侧红条,不把整张卡染红 */
+.permission.confirm-danger {
+  box-shadow: inset 3px 0 0 var(--vscode-errorForeground, #f48771), 0 12px 32px rgba(0, 0, 0, 0.26);
+}
+/* 对话框本体:宽度跟截图,居中由 .perm-modal 负责 */
+.perm-dialog {
+  width: min(560px, 100%);
+  outline: none;
+}
+/* 对话框根节点是 `tabindex="-1"` 的容器（只用来收键盘），它自身不需要焦点环；
+   里面的选项 / 输入框仍然各有可见的焦点指示。 */
+.perm-dialog:focus-visible {
+  outline: none;
+}
+.perm-titlebar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 26px;
+}
+.perm-titlebar .spacer {
+  flex: 1;
+}
+/* 右上角的折叠按钮(∨):展开/收起命令或 diff 路径等详情 */
+.perm-toggle {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  line-height: 1;
+}
+.perm-toggle:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.14));
+  color: var(--vscode-foreground);
+}
+.perm-toggle.open {
+  transform: rotate(180deg);
+}
+.perm-detail {
+  margin-top: 8px;
+}
+/* 选项列表:每行一个方块按钮,选中行反白 */
+.perm-options {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 11px;
+}
+.perm-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 11px;
+  border-radius: 7px;
+  /* 选项是**可点击控件**：透明底 + 描边，hover 才上色。
+     这样不会和上面“内容预览区”的代码块底色撞在一起（用户反馈两者配色一样、分不清）。 */
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+  background: transparent;
+  color: var(--vscode-foreground);
+  font-size: 0.95em;
+}
+.perm-option:hover {
+  background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+  border-color: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 55%, transparent);
+}
+.perm-option.selected {
+  background: var(--vscode-button-background, #0b6bcb);
+  border-color: var(--vscode-button-background, #0b6bcb);
+  color: var(--vscode-button-foreground, #fff);
+}
+.perm-option.selected .perm-num {
+  opacity: 0.9;
+}
+.perm-num {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+  min-width: 10px;
+}
+.perm-option-label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* “告诉 pi 换个做法”:回车 = 拒绝并带上这段说明 */
+.perm-note {
+  width: 100%;
+  margin-top: 9px;
+  padding: 8px 11px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  background: var(--vscode-input-background, #fff);
+  color: var(--vscode-input-foreground, var(--vscode-foreground));
+  font-size: 0.92em;
+  outline: none;
+}
+.perm-note::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+.perm-note:focus {
+  border-color: var(--vscode-focusBorder);
+}
+.perm-esc {
+  margin-top: 8px;
+  font-size: 0.8em;
+  color: var(--vscode-descriptionForeground);
+}
+
+/* 保留旧的 head/icon 样式给可能的旧标记(不删以免影响其它组件) */
+.perm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.perm-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  font-size: 0.8em;
+  /* 中性底色(原来是土黄):只靠 allowed/denied 变体上色 */
+  background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  flex-shrink: 0;
+}
+.perm-icon-allowed {
+  background: color-mix(in srgb, var(--vscode-testing-iconPassed, #388a34) 18%, transparent);
+  color: var(--vscode-testing-iconPassed, #388a34);
+}
+.perm-icon-denied,
+.perm-icon-expired {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 18%, transparent);
+  color: var(--vscode-errorForeground, #f48771);
+}
+.perm-title {
+  font-weight: 600;
+  font-size: 0.95em;
+}
+.perm-tool {
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.75em;
+  color: var(--vscode-descriptionForeground);
+  background: color-mix(in srgb, var(--vscode-foreground) 7%, transparent);
+  border-radius: 5px;
+  padding: 1px 6px;
+}
+/* 待审内容（命令 / 文件内容 / diff 片段）：**只读预览**。
+   用代码块底色 + 左侧强调条表示“这是一段要审的文本”，
+   与下面“描边按钮”式的选项行在视觉上彻底分开。 */
+.perm-cmd {
+  margin: 9px 0 0;
+  max-height: 180px;
+  overflow-y: auto;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.92em;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.1));
+  /* 左侧一条强调条 + 右侧小圆角：不用四边描边，避免像“可点的行” */
+  border: none;
+  border-left: 3px solid color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 65%, transparent);
+  border-radius: 0 6px 6px 0;
+  padding: 8px 10px;
+}
+.perm-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 9px;
+}
+.btn-allow {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: none;
+  padding: 4px 18px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.btn-allow:hover {
+  background: var(--vscode-button-hoverBackground);
+}
+.btn-deny {
+  background: var(--vscode-button-secondaryBackground, rgba(128, 128, 128, 0.2));
+  color: var(--vscode-button-secondaryForeground, var(--vscode-foreground));
+  border: none;
+  padding: 4px 14px;
+  border-radius: 6px;
+}
+.btn-deny:hover {
+  background: var(--vscode-button-secondaryHoverBackground, rgba(128, 128, 128, 0.3));
+}
+.permission-outcome {
+  margin-top: 8px;
+  font-size: 0.88em;
+  font-weight: 600;
+  color: var(--vscode-descriptionForeground);
+}
+.permission-allowed .permission-outcome {
+  color: var(--vscode-testing-iconPassed, #388a34);
+}
+.permission-denied .permission-outcome,
+.permission-expired .permission-outcome {
+  color: var(--vscode-errorForeground);
+}
+.permission-review-hint {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.85em;
+  margin-top: 6px;
+}
+.btn-always {
+  background: transparent;
+  color: var(--vscode-textLink-foreground);
+  border: none;
+  padding: 2px 4px;
+  border-radius: 5px;
+  font-size: 0.85em;
+}
+.btn-always:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+  text-decoration: underline;
+}
+/* 确认框遮罩:与权限模态**同一套定位与配色**(fixed 居中 + scrim 压暗),
+   之前是 `position: absolute; top: 52px`,贴在聊天区顶部,既太靠上又和权限框风格割裂。
+   与权限框的差别:确认框不当成“必须回答”,所以点遮罩 = 取消。 */
+.confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 46;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: color-mix(in srgb, var(--vscode-editor-background, #fff) 55%, transparent);
+}
+.confirm-overlay .permission {
+  margin: 0;
+  width: min(480px, 100%);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.26), 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+/* 确认框正文:普通文字块(句子),不是命令,所以不用等宽 pre */
+.perm-msg {
+  margin: 8px 0 0;
+  font-size: 0.92em;
+  line-height: 1.55;
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  border-radius: 8px;
+  padding: 8px 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+/* 确认按钮:与权限卡同一语言 —— 主按钮用主题按钮色,危险时改成“红字 + 描边” */
+.confirm-go {
+  background: var(--vscode-button-background, #0b6bcb);
+  color: var(--vscode-button-foreground, #fff);
+  border: 1px solid transparent;
+  padding: 4px 18px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.confirm-go:hover {
+  background: var(--vscode-button-hoverBackground, #0b6bcb);
+}
+.confirm-go.danger {
+  background: transparent;
+  color: var(--vscode-errorForeground, #f48771);
+  border-color: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 45%, transparent);
+}
+.confirm-go.danger:hover {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 14%, transparent);
+}
+/* inline delete confirmation inside the history overlay */
+.history-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 6%, transparent);
+  font-size: 0.9em;
+}
+
+/* danger confirm variant (delete / undo / full-auto)
+   只保留左侧红条由 `.permission.confirm-danger` 提供;
+   原来这里还把整张卡染成粉红边+粉红底,和新的中性权限卡风格不统一,已移除。 */
+.btn-danger {
+  background: var(--vscode-inputValidation-errorBackground, rgba(244, 135, 113, 0.2));
+  color: var(--vscode-errorForeground, #f48771);
+  border: 1px solid color-mix(in srgb, var(--vscode-errorForeground, #f48771) 45%, transparent);
+  padding: 4px 16px;
+  border-radius: 6px;
+  font-weight: 600;
+}
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f48771) 25%, transparent);
+}
+
+/* ---- jump to bottom ---- */
+
+.jump-bottom {
+  position: absolute;
+  /* 水平居中、放在消息区底部(= 输入框上方),不与输入框重叠 */
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 12px;
+  z-index: 18;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  color: var(--vscode-foreground);
+  font-size: 14px;
+  line-height: 1;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+}
+.jump-bottom:hover {
+  border-color: var(--vscode-focusBorder);
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 12%, var(--vscode-editor-background));
+}
+
+/* ---- parallel session tabs ---- */
+
+.tab-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--vscode-panel-border, transparent);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.tab-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  border-radius: 8px;
+  padding: 2px 4px 2px 8px;
+  max-width: 180px;
+  flex-shrink: 0;
+}
+.tab-chip.active {
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 14%, transparent);
+  border-color: var(--vscode-focusBorder, #007fd4);
+}
+.tab-label {
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  font-size: 0.85em;
+  padding: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-close {
+  background: transparent;
+  border: none;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.75em;
+  padding: 0 3px;
+  border-radius: 4px;
+}
+.tab-close:hover {
+  color: var(--vscode-errorForeground);
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+.tab-new {
+  background: transparent;
+  border: none;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.95em;
+  padding: 2px 7px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.tab-new:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+  color: var(--vscode-foreground);
+}
+
+/* ---- transcript search ---- */
+
+.search-bar {
+  position: absolute;
+  top: 44px;
+  right: 12px;
+  z-index: 25;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  width: min(320px, calc(100% - 24px));
+}
+.search-bar .history-input {
+  min-width: 0;
+}
+.search-count {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.82em;
+  flex-shrink: 0;
+}
+mark {
+  background: color-mix(in srgb, var(--vscode-editorWarning-foreground, #cca700) 45%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+/* ---- context pressure banner ---- */
+
+.pressure-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 12px 6px;
+  padding: 6px 10px;
+  border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-editorWarning-foreground, #cca700));
+  border-radius: 8px;
+  background: var(--vscode-inputValidation-warningBackground, rgba(204, 167, 0, 0.07));
+  font-size: 0.9em;
+  flex-shrink: 0;
+}
+
+/* ---- queue / notices / changed files ---- */
+
+.queue-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  padding: 4px 12px;
+  flex-shrink: 0;
+}
+.queue-chip {
+  /* chip 现在是个 flex 容器：kind 前缀 + 可截断的正文 + 单条删除按钮 */
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.25));
+  color: var(--vscode-badge-foreground, var(--vscode-foreground));
+  border-radius: 10px;
+  /* 右侧只留 4px：为 × 按钮让位（它自己有 16px 的可点区域） */
+  padding: 1px 4px 1px 9px;
+  font-size: 0.85em;
+  max-width: 70%;
+  /* ⚠️ flex 子项默认 `min-width: auto`，不置 0 则内层的 text-overflow 永远不触发 */
+  min-width: 0;
+}
+
+/* `steer:` / `follow-up:` 前缀：弱化一点，让正文更显眼 */
+.queue-kind {
+  flex-shrink: 0;
+  opacity: 0.7;
+}
+.queue-kind::after {
+  content: ":";
+}
+
+/* 正文：超出 40 字由模板截断，这里再接一道 ellipsis 兜底窄窗口 */
+.queue-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/**
+ * 排队消息里夹带的图片缩略图。
+ *
+ * pi 的 `queue_update` 只回传文本，图片是宿主按入队顺序补回来的 —— 不画出来的话
+ * 「只粘一张图」的消息在待发送列表里就什么都没有（用户反馈「图片看不了」）。
+ * 16px 见方足够认出是哪张，点一下开 lightbox 看大图。
+ */
+.queue-thumb {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  color: var(--md-on-surface-variant);
+}
+.queue-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.queue-thumb.clickable {
+  cursor: pointer;
+}
+.queue-thumb.clickable:hover {
+  outline: 1px solid var(--md-primary-text);
+  outline-offset: 1px;
+}
+.queue-clear {
+  background: transparent;
+  border: none;
+  color: var(--vscode-textLink-foreground);
+  font-size: 0.85em;
+  padding: 0 4px;
+}
+
+.notices {
+  padding: 0 12px;
+  flex-shrink: 0;
+}
+.notice {
+  /* 一行放「文字 + 关闭按钮」：文字可换行，× 固定在右侧顶部 */
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 0.88em;
+  color: var(--vscode-descriptionForeground);
+  padding: 2px 0;
+}
+.notice-text {
+  /* 不要 `flex: 1` —— 撑满会让 × 被推到容器最右边、离文字隔一大段空白。
+     用默认的 `flex: 0 1 auto`：短消息时 × 紧贴文字末尾，长消息换行时
+     × 仍贴着右上角（`align-items: flex-start` 让它不参与折行）。 */
+  min-width: 0;
+}
+/**
+ * 单条提示的关闭按钮。
+ *
+ * 以前系统提示是**只增不减**的：压缩上下文跑一次就永久挂着
+ * 「Compacting context (manual)…」和结果两条，把消息区往上挤。
+ * 现在每条都能关（带 ttl 的还会自动消失）。
+ * 平时低不透明度避免打扰，hover / focus 才显眼。
+ */
+.notice-dismiss {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.45;
+  cursor: pointer;
+}
+.notice-dismiss:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.notice-dismiss:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--md-primary-text);
+  outline-offset: 1px;
+}
+.notice-error {
+  color: var(--vscode-errorForeground);
+}
+
+/**
+ * 变更条 / 通知 / 队列都挂在消息区**外面**（App 的直接子元素），
+ * 所以它们没有 `--composer-pad` 那套内边距，得自己对齐。
+ *
+ * 左边距必须是 **48px** —— 消息内容列的位置：
+ *   `.messages` 的 padding-left 24 + 时间线轨道 14 + 行内 gap 10 = 48
+ * 原来写 12px，于是这条按钮比工具卡靠左 36px，视觉上"戳出时间线"（用户截图反馈）。
+ */
+.changed-files,
+.notices,
+.queue-bar {
+  padding-left: 48px;
+}
+.changed-files {
+  padding-top: 2px;
+  padding-bottom: 2px;
+  padding-right: 12px;
+  flex-shrink: 0;
+}
+.changed-toggle {
+  background: transparent;
+  border: none;
+  color: var(--vscode-textLink-foreground);
+  padding: 0;
+  font-size: 0.9em;
+}
+.changed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0;
+}
+.changed-item {
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  text-align: left;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.9em;
+}
+.changed-item:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+
+/* ---- flags / tree / status panels ---- */
+
+/* ---- 内嵌工具面板(flags / session tree / changes / pi tools) ---- */
+
+/* 点击外部关闭的透明遮罩:
+   内嵌面板会把消息区挤下去,用户仍预期“点空白处就收起”。
+   不用半透明黑底 —— 这些是工具面板,不是模态。 */
+.panel-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: transparent;
+}
+
+/**
+ * 工具条弹出的面板统一成**浮层卡片**。
+ *
+ * 为什么改：这些面板原来是“文档流里的块”（session tree / pi tools / changes 只有一圈细边，
+ * flags 只有一条下边线），打开后既挤压消息区、又和聊天内容几乎看不出区别（用户反馈
+ * “点击后风格不统一，有的和聊天界面区分不大”）。
+ * 现在它们和会话历史浮层（.history-pop）用同一套语言：浮在工具条下方、
+ * widget 背景 + 边框 + 阴影 + 圆角，不改变消息区布局。
+ */
+.flags-panel,
+.session-tree {
+  position: absolute;
+  top: 44px;
+  left: 12px;
+  right: 12px;
+  /* 必须高于 .panel-backdrop(30)，否则点面板自己也会被当成“点空白”关闭 */
+  z-index: 31;
+  max-height: min(56vh, 460px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  margin: 0;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28), 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+/* flags 面板内容很少：右对齐、宽度自适应，不做成整宽大卡片 */
+.flags-panel {
+  left: auto;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  /* 原来的一条下边线由浮层边框取代 */
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+}
+
+/* 浮层内部滚动（内容再长也只在卡片里滚，不撑高整个面板） */
+.session-tree > .tree-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+/* 布局见上方浮层规则；这里只管控件本身的排版 */
+.flags-panel {
+  font-size: 0.9em;
+  flex-shrink: 0;
+}
+.flags-panel label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+}
+/* percentage max-width inside a narrow <label> clips the text under the arrow */
+.flags-panel .pill {
+  max-width: 150px;
+}
+.cmd-desc {
+  color: var(--vscode-descriptionForeground);
+}
+
+/* 布局属性见上方“工具条面板统一浮层”规则；这里只保留不冲突的视觉细节 */
+.session-tree {
+  flex-shrink: 0;
+  /**
+   * **右对齐**，和工具栏按钮、会话历史保持一致。
+   *
+   * 工具栏的图标全在 header 右侧，面板却从左边弹出（基础规则是 `left/right: 12px`
+   * 铺满）—— 用户看到的是"点了右边的按钮，面板从最左边冒出来"，
+   * 与同样从右侧弹出的会话历史不在一条线上。
+   *
+   * 宽度改成确定的 `width`（原来是 `left/right` + `max-width`）：
+   * 右对齐之后宽度不再由两侧留白决定，必须显式给，否则会按内容 shrink 成很窄一条。
+   * 560px 足够放下长标题 + fork / edit+resend 两个按钮，窄面板用 `calc()` 兜底。
+   *
+   * 注：`.session-tree` 被会话树和 ChangesPanel 复用，两者一起对齐。
+   */
+  left: auto;
+  right: 12px;
+  width: min(560px, calc(100% - 24px));
+}
+.tree-header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  font-size: 0.9em;
+  font-weight: 600;
+  border-bottom: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.2));
+}
+.tree-body {
+  overflow-y: auto;
+  /* 长会话的树会缩进很深：禁止横向滚动，标题用省略号收尾 */
+  overflow-x: hidden;
+  padding: 4px 0;
+}
+.tree-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  font-size: 0.9em;
+  /* 缩进由内联 paddingLeft 给（并有上限），这里只保证内容可收缩 */
+  min-width: 0;
+}
+.tree-row:hover {
+  background: var(--vscode-list-hoverBackground, rgba(128, 128, 128, 0.12));
+}
+.tree-leaf {
+  background: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 12%, transparent);
+}
+/* N14: semantic class for active-branch highlight (distinct from leaf) */
+.tree-active {
+  background: color-mix(in srgb, var(--md-primary-text) 10%, transparent);
+}
+/**
+ * 层级状态用**三种不同手段**表达，而不是三档百分比相近的底色。
+ *
+ * 原来的写法是 leaf 12% / active 12% / current 14% —— 差两个百分点，
+ * 用户反馈“颜色区分不明显”，实测确实肉眼分不出。
+ * 现在：
+ *   - current：底色 18% + 左侧 3px 实色条 + 文字加粗（三重强调，一眼锁定）
+ *   - leaf：不给底色，交给右侧的 `leaf` 徽标（避免和 current 抢同一片蓝）
+ */
+.tree-current {
+  background: color-mix(in srgb, var(--md-primary-text) 18%, transparent);
+  box-shadow: inset 3px 0 0 var(--md-primary-text);
+  font-weight: 600;
+}
+/**
+ * 不在当前分支上的节点（rewind 之后留下的旧分支）。
+ *
+ * 树是分叉的：rewind 到某条旧消息再继续，旧分支不会被删除。两条链如果长得
+ * 一模一样，用户根本看不出「现在停在哪一条」。这里把旁支整体淡化，
+ * hover 时恢复 —— 既保持可点，又一眼分清主次。
+ */
+.tree-offbranch {
+  opacity: 0.55;
+}
+.tree-offbranch:hover {
+  opacity: 1;
+}
+
+.tree-leaf:not(.tree-current) {
+  background: transparent;
+}
+/**
+ * 角色用**颜色**区分（原来 user / assistant 的图标都是同一个灰，扫一眼分不出谁说的话）：
+ * user 走主色（问），assistant 走紫（答），与界面上用户气泡 / 思考块的配色一致。
+ */
+.tree-user .tree-role {
+  color: var(--md-primary-text);
+}
+.tree-assistant .tree-role {
+  color: var(--md-tertiary);
+}
+/**
+ * 当前行的徽标要能看见：原来是灰边框灰字，放在 18% 的蓝底上仍是灰的。
+ */
+.tree-current .tree-badge {
+  color: var(--md-on-primary-container);
+  background: var(--md-primary-container);
+  border-color: transparent;
+  font-weight: 600;
+}
+.notice-older summary {
+  color: var(--vscode-textLink-foreground);
+  cursor: pointer;
+  font-size: 0.88em;
+  padding: 2px 0;
+}
+.tree-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  /* 标题优先占空间，按钮组再让位 */
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.tree-badge {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.75em;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+  border-radius: 8px;
+  padding: 0 5px;
+  flex-shrink: 0;
+}
+.tree-btn {
+  background: transparent;
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+  color: var(--vscode-textLink-foreground);
+  border-radius: 5px;
+  font-size: 0.8em;
+  padding: 0 6px;
+  flex-shrink: 0;
+  /* 默认让位给标题：鼠标悬停或键盘聚焦到该行时才显示 */
+  opacity: 0;
+  transition: opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+.tree-row:hover .tree-btn,
+.tree-row:focus-within .tree-btn {
+  opacity: 1;
+}
+
+/* 树头部的条目计数（长会话一眼知道有多少条） */
+.tree-count {
+  color: var(--vscode-descriptionForeground);
+  font-weight: 400;
+  font-size: 0.9em;
+}
+/* 深度引导线：不靠无限缩进表达层级，而是在左侧画一条淡竖线 */
+.tree-row[data-depth] {
+  position: relative;
+}
+.tree-row[data-depth]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  /* 竖线位置跟随（有上限的）缩进 */
+  left: calc(var(--tree-indent, 8px) + 2px);
+  width: 1px;
+  /* 原来 10% 前景色在浅色主题下几乎看不见，层级只能靠缩进猜 —— 提到 22% */
+  background: color-mix(in srgb, var(--md-on-surface-variant) 22%, transparent);
+  pointer-events: none;
+}
+
+/* ---- composer ---- */
+
+.composer-wrap {
+  position: relative;
+  /* 水平内边距抽成变量：@ / 命令补全菜单要**和输入框左右对齐**（不能贴在 wrap 边缘） */
+  --composer-pad: clamp(24px, 12%, 96px);
+  padding: 6px var(--composer-pad) 8px;
+  flex-shrink: 0;
+}
+
+.composer {
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  border-radius: 10px;
+  background: var(--vscode-input-background, var(--vscode-editor-background));
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+  /* NOT hidden: custom dropdown menus must escape the composer bounds */
+  overflow: visible;
+}
+.composer:focus-within {
+  border-color: var(--vscode-focusBorder);
+}
+
+.input {
+  width: 100%;
+  resize: none;
+  background: transparent;
+  color: var(--vscode-input-foreground);
+  border: none;
+  padding: 7px 12px 5px;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.45;
+  max-height: 160px;
+  overflow-y: auto;
+}
+.input:focus {
+  outline: none;
+}
+.input::placeholder {
+  color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+}
+
+.bar-icon {
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  font-size: 15px;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 6px;
+}
+.bar-icon:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+}
+
+.perm-wrap {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--vscode-descriptionForeground);
+}
+.perm-select-icon {
+  font-size: 11px;
+  opacity: 0.85;
+}
+
+/* 窄窗口（≤560px）：输入条的工具按钮、模型胶囊、权限胶囊、发送键加起来会超出
+   350~500px 的侧边栏宽度。M3 的响应式做法是把次要操作收起来；但本项目的所有入口
+   都必须保留（不能藏功能），因此改为：
+     - 允许 `.composer-bar` 换行（spacer 占满第一行，第二行从左侧依次排），
+     - 同时把图标按钮 / 发送键缩到 dense 尺寸，减少换行概率。
+   换行只发生在工具条内部，DOM 顺序与点击行为完全不变。 */
+@media (max-width: 460px) {
+  .composer-bar {
+    flex-wrap: wrap;
+    /* 右对齐：让发送键始终落在最后一行的最右端（M3 里主操作靠右下）。
+       左对齐时最后一行的 send 会孤零零贴在左边，看起来像“掉了一排”。 */
+    justify-content: flex-end;
+    column-gap: 2px;
+    row-gap: 4px;
+  }
+  /* 只在输入工具条里取消 spacer（header / footer 的 spacer 仍要拉开左右） */
+  .composer-bar .spacer {
+    display: none;
+  }
+  .bar-icon {
+    width: 26px;
+    height: 26px;
+  }
+  .send-btn {
+    width: 36px;
+    height: 36px;
+  }
+  .pill-toggle {
+    padding: 0 8px;
+  }
+  /* 下拉胶囊允许被压缩到文字省略号（否则它会把后面的发送键挤出可视区） */
+  .composer-bar .select-pill {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .composer-bar .select-label {
+    max-width: 96px;
+  }
+  /* 窄窗下表格单元格收窄，减少内部横向滚动 */
+  .markdown th,
+  .markdown td {
+    padding: 8px 12px;
+  }
+}
+
+.send-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+  border: none;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.send-btn:hover:not(:disabled) {
+  background: var(--vscode-button-hoverBackground);
+}
+.send-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.send-btn.stop {
+  background: var(--vscode-inputValidation-errorBackground, rgba(244, 135, 113, 0.15));
+  color: var(--vscode-errorForeground);
+  border: 1px solid var(--vscode-inputValidation-errorBorder, transparent);
+  font-size: 10px;
+}
+
+.btn-secondary {
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  border: 1px solid var(--vscode-panel-border, rgba(128, 128, 128, 0.4));
+  padding: 3px 10px;
+  border-radius: 6px;
+  font-size: 0.9em;
+}
+
+.mention-popup {
+  position: absolute;
+  bottom: 100%;
+  left: 12px;
+  right: 12px;
+  /* 命令条目可能有 12+ 条（内置 + 扩展 + 技能）：放宽一些，超出仍在卡片内滚动 */
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--vscode-editorSuggestWidget-background, var(--vscode-editorWidget-background));
+  border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-widget-border, transparent));
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+}
+.mention-item {
+  background: transparent;
+  border: none;
+  color: var(--vscode-foreground);
+  text-align: left;
+  padding: 5px 9px;
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 0.9em;
+}
+.mention-item:hover {
+  background: var(--vscode-editorSuggestWidget-selectedBackground, var(--vscode-list-activeSelectionBackground));
+}
+/**
+ * `/` 菜单的来源分组标题（Built-in / Extension / Prompt / Skill）。
+ *
+ * 注意：**不要用 position: sticky**。`.mention-popup` 是 flex 列容器，
+ * 多个 sticky 组标题会在滚动时全部叠到顶部、互相遮挡，下面的条目透过半透明背景看过去
+ * 就像"文字变淡/看不清"（真实踩到过）。这里用普通流式标题 + 组间分隔线。
+ */
+/**
+ * 组标题要**一眼能认出是"分组头"**，而不是又一行淡字：
+ *  - 强调色 + 加粗 + 更宽的字距（和等宽的条目文字形成对比）；
+ *  - 左侧 2px 色条 + 极淡的同色底条（像 VS Code / GitHub 的分组头）；
+ *  - 右侧用渐变细线延伸，视觉上把这一组"框"起来。
+ * 颜色取 VS Code 的 focusBorder（强调色），保证跟随主题；85% 混前景色换对比度。
+ */
+.mention-group {
+  display: flex;
+  align-items: center;
+  padding: 9px 10px 5px;
+  font-size: 0.7em;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  /* 85% 强调色 + 15% 前景色：既保留色相，又保证浅色主题下的对比度 */
+  color: color-mix(in srgb, var(--vscode-focusBorder, #0b6bcb) 85%, var(--vscode-foreground));
+  background: color-mix(in srgb, var(--vscode-focusBorder, #0b6bcb) 8%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  border-left: 2px solid var(--vscode-focusBorder, #0b6bcb);
+}
+/* 第一组不需要顶部分隔线 */
+.mention-group:first-child {
+  border-top: none;
+  padding-top: 6px;
+}
+/* 右侧渐变细线：把组标题"拉"成一条分组带 */
+.mention-group::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  margin-left: 8px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--vscode-focusBorder, #0b6bcb) 45%, transparent),
+    transparent
+  );
+}
+/* 组内条目与组标题之间留一点呼吸感 */
+.mention-group + .mention-item {
+  margin-top: 1px;
+}
+
+/* 补全项：文字必须是实色 foreground —— 菜单底是 surface 色，
+   半透明文字叠上去对比度不够，会"看起来是灰的、几乎读不出来" */
+/**
+ * 关键：`.mention-popup` 是 `display: flex; flex-direction: column`，
+ * 子项默认 `flex-shrink: 1`。条目一多（内置 9 + 扩展/技能若干）总高度超过 max-height 时，
+ * 浏览器**先压缩每个子项**而不是滚动 —— 表现为行高塌陷、文字互相重叠、
+ * 看起来像"灰糊糊一片读不出来"（真实踩到过）。
+ * 这里禁止收缩，让容器按 overflow-y 正常滚动。
+ */
+.mention-popup > * {
+  flex-shrink: 0;
+}
+
+.mention-popup .mention-item {
+  color: var(--vscode-foreground);
+  line-height: 1.5;
+  padding: 6px 10px;
+}
+/* 描述比命令名次要，但仍要可读 */
+.mention-popup .cmd-desc {
+  color: var(--vscode-descriptionForeground);
+}
+/* 补全项强制单行：命令描述可能很长（技能说明能写好几行），
+   一旦换行，200px 高的菜单一次只能看到 4~5 条，看起来像“命令只有这几条”。 */
+.mention-item {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* 描述部分比命令名更次要：用省略号收尾，不要抢走整行 */
+.cmd-desc {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 已发送图片的小缩略图（点击 chip 可看大图） */
+.image-chip-thumb {
+  width: 18px;
+  height: 18px;
+  object-fit: cover;
+  border-radius: 4px;
+  /* 与 chip 文字基线对齐 */
+  vertical-align: -4px;
+  margin-right: 4px;
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+}
+/* 可预览的 chip 给一点"可点"的提示 */
+.image-chip.clickable {
+  cursor: zoom-in;
+}
+.image-chip.clickable:hover {
+  border-color: color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 55%, transparent);
+}
+
+.image-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+.composer .image-chips {
+  padding: 8px 12px 0;
+  margin-bottom: 0;
+}
+.image-chip {
+  background: var(--vscode-badge-background, rgba(128, 128, 128, 0.25));
+  border-radius: 10px;
+  padding: 1px 9px;
+  font-size: 0.85em;
+}
+.image-chip button {
+  background: transparent;
+  border: none;
+  color: inherit;
+  padding: 0 0 0 4px;
+}
+/* 可点击预览的图片 chip(输入框里的附件):给出可点的视觉反馈 */
+.image-chip.clickable {
+  cursor: zoom-in;
+}
+.image-chip.clickable:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.4));
+}
+/* 图片大图预览遮罩:点背景或 Esc 关闭 */
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.72);
+  cursor: zoom-out;
+}
+.lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
+  /* 点图片本身不关掉遮罩(方便看细节) */
+  cursor: default;
+}
+.file-chip-name {
+  background: transparent;
+  border: none;
+  color: inherit;
+  padding: 0 !important;
+}
+.file-chip-name:hover {
+  text-decoration: underline;
+}
+
+/* ---- footer ---- */
+
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 12px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.8em;
+  border-top: 1px solid var(--vscode-panel-border, transparent);
+  flex-shrink: 0;
+}
+.session-name {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stats-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+/* context usage meter: green / amber / red by pressure */
+.ctx-meter {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--vscode-descriptionForeground);
+  background: transparent;
+  border: none;
+  padding: 1px 4px;
+  border-radius: 5px;
+  font-size: inherit;
+}
+.ctx-meter:hover {
+  background: var(--vscode-toolbar-hoverBackground, rgba(128, 128, 128, 0.15));
+  color: var(--vscode-foreground);
+}
+.ctx-bar {
+  display: inline-block;
+  width: 46px;
+  height: 5px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  overflow: hidden;
+}
+.ctx-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 3px;
+  background: var(--vscode-testing-iconPassed, #388a34);
+}
+.ctx-mid .ctx-bar > span {
+  background: var(--vscode-editorWarning-foreground, #cca700);
+}
+.ctx-high .ctx-bar > span {
+  background: var(--vscode-errorForeground, #f48771);
+}
+.ctx-high {
+  color: var(--vscode-errorForeground);
+}
+/* stats detail popover above the footer */
+.stats-pop {
+  position: absolute;
+  right: 12px;
+  bottom: 34px;
+  z-index: 32;
+  width: 300px;
+  padding: 8px 10px;
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
+  border-radius: 8px;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.2);
+  font-size: 0.85em;
+}
+.stats-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+}
+.stats-row > span:first-child {
+  color: var(--vscode-descriptionForeground);
+}
+.stats-note {
+  color: var(--vscode-descriptionForeground);
+  font-size: 0.9em;
+  padding: 0 0 4px;
+  border-bottom: 1px solid color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  margin-bottom: 4px;
+}
+
+/* ==========================================================================
+   2.5 图标（Material Symbols 风格线条图标）
+   ==========================================================================
+   两套 UI 的图标统一由 `src/webview-shared/icons.ts` 提供 path 数据，
+   经 `Icon.vue` / `Icon.tsx` 渲染成内联 SVG（CSP 不允许图标字体，见该文件注释）。*/
+
+/* ---- 内联 SVG 图标 ---- */
+
+/* `vertical-align` 让 1em 的图标与正文基线光学对齐（-0.125em 是 M3 的常用值）；
+   `pointer-events: none` 保证点击事件始终落在按钮上 —— 否则事件目标变成 <svg>，
+   icon-btn 的 state layer 与「点空白关闭补全菜单」的判定都会失效。 */
+.ico {
+  display: inline-block;
+  vertical-align: -0.125em;
+  flex: none;
+  pointer-events: none;
+  overflow: visible;
+}
+
+/* 图标按钮 / 图标行统一成 flex 居中：
+   SVG 是替换元素，在行内布局里按基线定位，不同字号的按钮会出现「图标偏上」。
+   下面这些类的原规则只设了尺寸与内边距，这里补 display，不影响布局语义。
+
+   `justify-content: center` 不能漏：默认是 flex-start，纯图标按钮会「贴左」，
+   看起来就像图标在圆里偏了一块（用户实测反馈的第一处）。 */
+:is(
+    .send-btn,
+    .bar-icon,
+    .jump-bottom,
+    .history-del,
+    .tool-diff,
+    .msg-action-btn,
+    .icon-btn,
+    .tool-caret,
+    .tree-role,
+    .perm-select-icon,
+    .history-search-icon
+  ) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+/* 图标 + 文字的行（工具名）从左侧排：不能居中，否则图标会离开文字。 */
+.tool-name {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 5px;
+}
+
+/* 方形 / 圆形图标按钮清掉浏览器默认 padding（button 默认 1px 6px），
+   否则圆形按钮里的图标会整体偏左 6px，与居中互相拉扯。
+   `.icon-btn` 不在此列：它可能是「HTML / MD」这种纯文字按钮，需要保留 0 8px 内边距。 */
+:is(.send-btn, .jump-bottom, .bar-icon, .history-del) {
+  padding: 0;
+}
+
+/* ---- CSS 装饰图标（`content`）：同样走线条风格 ----
+   为什么用 mask 而不是字符：emoji/几何符号在不同平台字形不同，还可能渲染成彩色；
+   mask 只取形状，颜色由 `background-color: currentColor` 决定，主题切换自动跟随。 */
+
+:root {
+  --md-ico-expand-more: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.8 9.8l5.2 5.2 5.2-5.2'/%3E%3C/svg%3E");
+  --md-ico-expand-less: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.8 14.2l5.2-5.2 5.2 5.2'/%3E%3C/svg%3E");
+  --md-ico-warning: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4.6l8.6 15.2H3.4z'/%3E%3Cpath d='M12 10v4.4'/%3E%3Cpath d='M12 17.1v.1'/%3E%3C/svg%3E");
+  --md-ico-description: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M13.6 3.6H6.4A1.4 1.4 0 0 0 5 5v14a1.4 1.4 0 0 0 1.4 1.4h11.2A1.4 1.4 0 0 0 19 19V9z'/%3E%3Cpath d='M13.6 3.6V9H19'/%3E%3Cpath d='M8.4 13.2h7.2'/%3E%3Cpath d='M8.4 16.6h4.8'/%3E%3C/svg%3E");
+  --md-ico-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M5.5 12.5l4.4 4.4L18.5 8'/%3E%3C/svg%3E");
+  --md-ico-close: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6.6 6.6l10.8 10.8'/%3E%3Cpath d='M17.4 6.6L6.6 17.4'/%3E%3C/svg%3E");
+  --md-ico-info: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.9' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3.6a8.4 8.4 0 1 1 0 16.8 8.4 8.4 0 0 1 0-16.8z'/%3E%3Cpath d='M12 11v5.2'/%3E%3Cpath d='M12 7.9v.1'/%3E%3C/svg%3E");
+}
+
+.thought-summary::after,
+.empty::before,
+.msg-error::before,
+.mention-popup:not(:has(.mention-group)) .mention-item::before,
+.permission-allowed .permission-outcome::before,
+.permission-denied .permission-outcome::before,
+.permission-expired .permission-outcome::before {
+  content: "";
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  vertical-align: -0.125em;
+  background-color: currentColor;
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center;
+  mask-position: center;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+
+.thought-summary::after {
+  /* 展开指示必须显眼：原来这里什么都没显示（见上方 content 的说明），
+     用户根本不知道 "Thought for 2s" 可以点。固定 14px，并用 70% 前景色，
+     比默认的 descriptionForeground 更清楚一点。 */
+  width: 14px;
+  height: 14px;
+  vertical-align: -0.18em;
+  color: color-mix(in srgb, var(--md-on-surface-variant) 90%, transparent);
+  -webkit-mask-image: var(--md-ico-expand-more);
+  mask-image: var(--md-ico-expand-more);
+}
+/* 悬停时整行有底色反馈（已有 .thought-summary:hover），箭头跟着加深 */
+.thought-summary:hover::after {
+  color: var(--md-on-surface);
+}
+.thought.open .thought-summary::after {
+  -webkit-mask-image: var(--md-ico-expand-less);
+  mask-image: var(--md-ico-expand-less);
+}
+/* 空状态：M3 的占位图标，尺寸固定（父级已给 32px 行高） */
+.empty::before {
+  display: block;
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 10px;
+  -webkit-mask-image: var(--md-ico-info);
+  mask-image: var(--md-ico-info);
+}
+.msg-error::before {
+  margin-right: 6px;
+  -webkit-mask-image: var(--md-ico-warning);
+  mask-image: var(--md-ico-warning);
+}
+.mention-popup:not(:has(.mention-group)) .mention-item::before {
+  width: 13px;
+  height: 13px;
+  margin-right: 8px;
+  opacity: 0.8;
+  -webkit-mask-image: var(--md-ico-description);
+  mask-image: var(--md-ico-description);
+}
+.permission-allowed .permission-outcome::before {
+  margin-right: 5px;
+  -webkit-mask-image: var(--md-ico-check);
+  mask-image: var(--md-ico-check);
+}
+.permission-denied .permission-outcome::before,
+.permission-expired .permission-outcome::before {
+  margin-right: 5px;
+  -webkit-mask-image: var(--md-ico-close);
+  mask-image: var(--md-ico-close);
+}
+
+/* ==========================================================================
+   3. Material Design 3 skin（S2）—— 输入框与消息区
+   ==========================================================================
+   本小节覆盖上面的纯视觉属性（颜色 / 圆角 / 阴影 / 字号），不改任何布局语义：
+   时间线 rail 的定位、间距计算、`pre` 的白保留、flex 压缩保护都保持原样。
+
+   覆盖顺序依赖：本文件末尾，同特异性选择器后写者胜；旧规则若更具体，
+   这里就用同样具体的选择器覆盖（不要靠 `!important`）。 */
+
+/* ---- 画布 ---- */
+
+/* M3 的「surface」是整块画布；侧栏色会被 editorWidget / container 层级盖住，
+   这里统一到 editor 背景，让消息列表看起来是「一堆卡片浮在画布上」。 */
+.app {
+  background: var(--md-surface);
+}
+
+.messages {
+  background: var(--md-surface);
+}
+
+/* ---- 用户消息：M3 的 user bubble（无描边、单色底、12px 圆角） ---- */
+.user-card {
+  border: 1px solid transparent;
+  border-radius: var(--md-radius-md);
+  padding: 10px 14px;
+  /* 用户消息用 primary container（M3 里「一句话」的强调面）：
+     这是整屏最有“颜色”的一块，也是区分用户 / 助手最直观的手段。
+     正文色用 on-primary-container（= 主题前景色），对比度不受影响。 */
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  /* M3 的 surface 层级已经由色阶表达，气泡不再额外投影 */
+  box-shadow: none;
+}
+
+/* 用户消息进场：从下方 8px 淡入（M3 emphasized-decelerate）。
+   只挂在 App 标记出来的"刚发送"那一条上（`.msg-enter`），
+   历史消息重建、流式内容更新都不播 —— 否则整屏会一起闪。 */
+/**
+ * 工具卡 / 思考块的进场：从上方 6px 淡入 + 轻微缩小。
+ *
+ * 为什么是「上方」而不是像 `.msg-enter` 那样从下方：卡片是**追加在时间线末尾**的，
+ * 视觉上是"新内容接在下面",从上方落下更符合"它挤进来的位置"。
+ * 位移只给 6px —— 卡片有 12px 圆角和阴影，位移大了会显得整块在滑动。
+ *
+ * 只在刚出现的卡片上挂 `.card-enter`（由 App 的 `enterCards` 追踪），
+ * 历史回放 / 会话切换不播，否则打开长会话整屏会一起闪。
+ */
+@keyframes card-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.card-enter {
+  animation: card-enter var(--md-dur-short4) var(--md-ease-emphasized-decelerate) both;
+}
+
+@keyframes msg-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.user-card.msg-enter {
+  animation: msg-enter var(--md-dur-short4) var(--md-ease-emphasized-decelerate) both;
+}
+
+/* 用户消息文本：M3 body-medium（14px / 20px / 0.25px） */
+.user-text {
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+}
+
+/* 跳转闪光：用主色容器做一次淡入，动画定义在文件末尾覆盖同名 keyframes */
+.user-card.flash {
+  /* 跳转闪光：M3 的「短暂强调」是 200~400ms，1.2s 太拖、像页面卡了一下。
+     曲线用 emphasized decelerate（开场快、尾段缓慢收），观感是「亮一下然后稳住」。 */
+  animation: flashbg var(--md-dur-medium2) var(--md-ease-emphasized-decelerate);
+}
+
+/* 吸顶卡与消息内容列的关系（用户要求「左侧和右侧一样、比工具卡多一点、不要顶到时间线」）：
+
+   参考数字：
+     - `.messages` 的 padding 是 `12px 16px 6px 24px`；
+     - 工具卡 / 用户气泡的左边缘 = padding-left 24 + 轨道 14 + gap 10 = **48px**；
+     - 工具卡的右边缘 = padding-right = **16px**；
+     - 轨道右边缘 = 24 + 14 = **38px** —— 吸顶卡左边必须大于它，否则压到时间线上。
+
+   解读用户诉求：「比工具卡多一点」是**比工具卡宽一点**（吸顶卡是浮层，视觉上应该
+   略微包住消息列），「左侧和右侧一样」是**左右外扩量相同**（不要求像素值相等 ——
+   工具卡左右本身的缩进就不一样）。
+
+   实际取值（**左右超出工具卡的宽度相同**，各 8px）：
+     - left  = 48 - 8 = **40px**（比工具卡左缘外扩 8px；距轨道右边缘 2px，左侧下限）
+     - right = (16 + 10) - 8 = **18px**（比工具卡右缘外扩 8px；距滚动条还有 8px）
+
+   注意两侧的基准不同，必须分开算：左侧基准是「padding + 轨道 + 行距」，
+   右侧基准是「padding + **滚动条实宽**」——`.messages` 的滚动条是实宽 10px，
+   不是 overlay，它会把内容区挤窄。
+
+   两侧的基准不同，必须分开算：
+     - 左：工具卡左边缘 = padding-left 24 + rail 14 + gap 10 = 48px；
+     - 右：工具卡右边缘 = padding-right 16 **+ 滚动条实宽 10px** = 26px
+           （`.messages` 的滚动条是实宽不是 overlay，内容区右边缘会被它挤窄）；
+     - 吸顶卡挂在 `.messages-wrap` 上（不含 padding 与滚动条），所以 right 要把这两项都减掉。
+
+   之前写成 8px 时右侧比左侧多出 10px —— 正是漏算了滚动条（用户截图「右侧太多了」）。
+   两侧外扩量相同 = 8px：这样卡片是「均匀包住消息列」的浮层，视觉上左右对称；
+   右侧 18px 距滚动条（占位 0~10px）仍有 8px 间隙，不会被阴影糊到。
+
+   抽成变量：以后调 `.messages` 的 padding 只需改这一处；
+   防回归测试断言「左右外扩量相等」「都外扩（比工具卡宽）」「左边不越过轨道」。 */
+.messages-wrap {
+  --float-inset-left: 40px;
+  --float-inset-right: calc(16px + var(--md-scrollbar-w) - 8px); /* = 18px：与左侧同样外扩 8px */
+}
+
+/* 吸顶用户卡：与 in-flow 用户气泡**同色**（primary container）
+
+   为什么改成同色：用户希望“吸顶卡看起来就是那条提问飘在顶上”，
+   而不是另一张白卡片 —— 同色能让吸顶卡与气泡形成直接的视觉联系。
+
+   同色会带来一个副作用（之前改成白色的原因）：吸顶卡和下方的气泡错开圆角时，
+   两张同色卡片叠在一起会被读成“缺口”。用 **elev-2 阴影 + 淡主色描边** 把吸顶卡
+   压成一张“浮在上面的卡片”，叠合处的圆角由阴影分隔，不再糊成一片。
+
+   **定位**：绝对定位覆盖在 `.messages-wrap` 顶部（不是 sticky）。
+   原因：sticky 元素占流内高度，出现 / 消失时把下方消息整体推动 40~50px，
+   这个硬跳才是“吸顶卡动画僵硬”的真正来源；改成覆盖层后它不参与布局。 */
+.float-user {
+  position: absolute;
+  top: 0;
+  left: var(--float-inset-left);
+  right: var(--float-inset-right);
+  z-index: 6;
+  margin: 0;
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  border: 1px solid color-mix(in srgb, var(--md-primary-text) 22%, transparent);
+  border-radius: var(--md-radius-md);
+  padding: 10px 14px;
+  box-shadow: var(--md-elev-2);
+  /* 只过渡阴影 / 描边：颜色与位置不动，滚动时不闪 */
+  transition:
+    box-shadow var(--md-dur-short) var(--md-ease-standard),
+    border-color var(--md-dur-short) var(--md-ease-standard);
+}
+
+/**
+ * 吸顶卡的进出场（Vue `<Transition name="float">`）。
+ *
+ * 原来只有进场（`animation: float-user-in`），消失是 `v-if` 直接摘掉 ——
+ * 点「跳到最新」时卡片"啪"地不见，用户反馈"生硬"。
+ * 现在进出都走过渡，且曲线分开：进场 emphasized-decelerate（落得稳），
+ * 离场 emphasized-accelerate（收得干脆，不让它拖住视线）。
+ *
+ * 位移只给 8px + 0.98 缩放：卡片有 12px 圆角和 elev-2 阴影，
+ * 位移再大整块会像在滑动；太小（<4px）又看不出动效。
+ */
+.float-enter-active {
+  transition:
+    opacity var(--md-dur-medium2) var(--md-ease-emphasized-decelerate),
+    transform var(--md-dur-medium2) var(--md-ease-emphasized-decelerate);
+}
+.float-leave-active {
+  transition:
+    opacity var(--md-dur-short3) var(--md-ease-emphasized-accelerate),
+    transform var(--md-dur-short3) var(--md-ease-emphasized-accelerate);
+}
+.float-enter-from,
+.float-leave-to {
+  opacity: 0;
+  transform: translateY(-8px) scale(0.98);
+}
+.float-user:hover {
+  border-color: var(--md-primary-text);
+  box-shadow: var(--md-elev-3);
+}
+
+
+/* 滚动换到下一条提问时，`.float-text` 会因 key 变化重建 → 重播一次极短淡入。
+   为什么只动文字不动整卡：整卡重播动画在快速滚动时像闪烁；
+   文字单独淡入则读起来是“内容换了一条”，与 IDE 的吸顶标题切换手感一致。 */
+.float-text {
+  animation: float-text-in var(--md-dur-short3) var(--md-ease-standard) both;
+}
+@keyframes float-text-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 时间戳 / 辅助文字：M3 label-medium */
+.float-time,
+.row-time,
+.row-time-static {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.5px;
+}
+
+/* ---- 空状态：headline-small 标题 + body 说明，居中、无渐变 ---- */
+
+.empty {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  margin-top: 56px;
+  text-align: center;
+}
+/* M3 空状态有一个大号「占位图标」；用字符装饰（CSP 禁止外部图标字体），
+   不新增任何资源文件，也不污染可访问性树（content 不会被读屏朗读）。 */
+.empty::before {
+  content: "◇";
+  display: block;
+  font-size: 32px;
+  line-height: 40px;
+  margin-bottom: 8px;
+  color: color-mix(in srgb, var(--md-primary-text) 70%, transparent);
+}
+
+/* ---- 时间线轨道：改用 outline-variant 与语义色角色 ---- */
+
+.tl-rail::before,
+.assistant-msg:not(.no-tail):not(:last-child) .msg-actions::after {
+  background: var(--md-outline-variant);
+}
+
+/* 轨道上的小圆点也是「状态指示器」：M3 用语义色，不用主题 focus 色 */
+.rail-user .tl-dot {
+  background: var(--md-primary);
+}
+.rail-ok .tl-dot {
+  background: var(--md-success);
+}
+.rail-error .tl-dot {
+  background: var(--md-error);
+}
+.rail-running .tl-dot {
+  background: var(--md-primary);
+}
+.rail-warn .tl-dot {
+  background: var(--md-warning);
+}
+.rail-muted .tl-dot {
+  background: color-mix(in srgb, var(--md-on-surface-variant) 60%, transparent);
+}
+
+/* ---- 思考块：折叠行 + 内嵌代码面 ---- */
+
+.thought {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+.thought-summary {
+  /* 思考块的标题行：button 为了可访问性（aria-expanded），样式保持原来的 summary 观感。
+     注意：**不要给 background 加 transition**。带 `color-mix()` 的背景色在
+     过渡期间会被浏览器表示为 oklab 中间值，而某些环境下（headless / 首帧主题切换）
+     过渡时钟不推进，计算值就永久停在起始色（实测：亮色主题下输入框一直是深灰）。
+     M3 的 hover 反馈本来就靠 state layer 的 opacity 过渡，颜色瞬时切换完全可接受。 */
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.thought-summary:hover {
+  background: color-mix(in srgb, var(--md-on-surface) 8%, transparent);
+}
+.thought pre {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  /* 思考内容只用左侧细条 + 斜体等宽字表达，不铺灰底 */
+  border-left: 2px solid var(--md-outline-variant);
+  border-radius: 0 var(--md-radius-sm) var(--md-radius-sm) 0;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-family: var(--md-font-mono);
+  font-size: 12px;
+  /* 行距 15px（1.25）：思考文本一行通常很长，18px 的行距在窄面板里让整块显得松散，
+     段与段之间的空行（pre 里是真实空行）也会被放大成 36px 的缝隙。
+     1.25 是等宽 12px 的可读下限 —— 再小（比如 14px）中文与反引号里的代码会粘连。 */
+  line-height: 15px;
+
+  /* 不设高度上限：用户要求「点开后全显示，不要滚动条」。
+     思考块本身就是"想看完整推理才点开"的，限高再加个内层滚动条等于让人滚两次
+     （页面一次 + 块内一次），体验很差。
+
+     代价是极长的思考会让时间线非常长 —— 可接受：它是折叠态（默认收起），
+     用户点开前就知道会是长内容。
+
+     **不要顺手把 `.tool-body` / `.io-pre` 也改成全展开**：
+     工具输出是"结果"，限高 + 内部滚动反而更好扫读。 */
+  max-height: none;
+  overflow: visible;
+}
+
+/* ---- 错误 / 提示行：M3 error container ---- */
+
+.msg-error {
+  padding: 10px 14px;
+  border-left: none;
+  border-radius: var(--md-radius-sm);
+  background: var(--md-error-container);
+  color: var(--md-on-error-container);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+}
+/* 状态不靠纯色区分：错误行前面补一个警告字符（读屏可读，不依赖颜色） */
+.msg-error::before {
+  content: "⚠ ";
+}
+
+.msg-note {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+/* 流式光标与「pi is working」：M3 用 primary 表达进行中 */
+.cursor,
+.thought-live {
+  color: var(--md-primary-text);
+}
+.working {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+/* 指示器现在是 `.working-dots` 里的三个点（见基础层定义），这里不再有伪元素。 */
+
+/* ---- 消息 hover 操作行：M3 icon button（28px 圆） ---- */
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 1;
+}
+.msg-action-btn:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+
+/* ---- 工具卡：M3 filled card（container 底 + elev-1 + 12px） ---- */
+
+.tool-card {
+  margin: 6px 0;
+  /* 垂直内边距 8 → 4：卡片高度从 48px 收到 40px。
+     标题行本身有 min-height: 32px 撑住点击热区，外层 8px 只是让文字上下更空，
+     一屏里工具卡一多就显得松散（用户反馈「文字上下空白太多」）。 */
+  padding: 4px 10px;
+  border: none;
+  border-radius: var(--md-radius-md);
+  /* 卡片面色：亮色下纯白（比画布白一档，观感清爽），暗色下提亮一档 */
+  background: var(--md-surface-card);
+  /* 第二层 inset 是「左侧 3px 状态条」：透明时不可见，运行 / 报错时上色。
+     用 inset 阴影而不是 border-left，避免改变内容宽度（否则 IN/OUT 会和头部错位）。 */
+  /* 阴影层级（从下到上）：
+       1. elev-1 外部投影
+       2. inset 3px 状态条（透明时不可见，运行 / 报错时上色）
+       3. inset 1px 描边（贴圆角的细边，白卡片在淡色画布上不靠阴影也能分清）
+     顺序刻意让状态条画在描边**上层**，否则左侧 1px 会被描边色盖住。 */
+  box-shadow: var(--md-elev-1), inset 3px 0 0 transparent, inset 0 0 0 1px var(--md-outline-variant);
+}
+.tool-card.tool-running {
+  /* 运行中：左侧 3px 主色条 + 极淡的主色底，让“正在干活”的卡片一眼跳出来 */
+  background: color-mix(in srgb, var(--md-primary-text) 6%, var(--md-surface-card));
+  box-shadow: var(--md-elev-1), inset 3px 0 0 var(--md-primary-text), inset 0 0 0 1px var(--md-outline-variant);
+}
+.tool-card.tool-error {
+  /* 失败态改成 M3 的 error container 形态：淡红底 + 1px 红内边。
+     之前这里是「3px 红实条从卡片顶端贯穿到底」，在圆角卡片上像一道红描边，
+     又粗又抢眼（用户截图里问“为什么这儿是红色”）。
+     语义仍然清楚：淡红底 + 轨道红点 + 头部 error 文本 / exit N 三重提示。 */
+  background: var(--md-error-container);
+  box-shadow: var(--md-elev-1), inset 0 0 0 1px color-mix(in srgb, var(--md-error) 40%, transparent);
+}
+/* 嵌套在用户气泡里的工具卡（例如 `!` 执行的 bash）：换成画布色，
+   否则两块 container 叠在一起，层级读不出来。
+   注意 `:not(...)`：不要把运行中 / 失败态的底色也覆盖掉。 */
+.user-card .tool-card:not(.tool-running):not(.tool-error) {
+  background: var(--md-surface-card);
+}
+
+/* 标题行：整行可点 → 加 state layer（圆角 8px），内边距负值让点击热区略大于视觉 */
+.tool-header {
+  gap: 8px;
+  padding: 4px 6px;
+  margin: -4px -6px;
+  border-radius: var(--md-radius-sm);
+  min-height: 32px;
+}
+/**
+ * 工具卡的 state layer 必须盖住**整张卡片**，而不是只盖标题行。
+ *
+ * 实测几何（headless Chrome 量的）：卡片 36px 高（padding 4px + 标题行 32px），
+ * 而 `.tool-header` 的盒子只有 32px —— 通用的 `inset: 0` 让它只覆盖中间那条，
+ * 上下各残留 4px 白边。悬停时看起来像「一块灰条压在卡片里、白边像阴影错位」，
+ * 这正是用户反馈的“阴影位置不对”。
+ *
+ * 用负 inset 把状态层扩到卡片边界（不动布局，热区仍是标题行）：
+ *   上：标题行有 margin-top:-4px，已与卡片上沿对齐 → 0
+ *   左右：标题行比内容区宽 12px（margin -6px），再各扩 4px 到卡片边缘
+ *   下：卡片 padding-bottom 4px
+ * 圆角改成卡片的 12px，否则 8px 的四角会比卡片更“方”，悬停露出灰角。
+ */
+.tool-header::after {
+  inset: 0 -4px -4px;
+  border-radius: var(--md-radius-md);
+}
+/* Material 的 hover 反馈是状态层，不是下划线 */
+.tool-header:hover .tool-name {
+  text-decoration: none;
+}
+
+.tool-name {
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  /* 工具名 = 代码语义，用 secondary 与 IN/OUT 标签同色，形成一组 */
+  color: var(--md-secondary);
+}
+
+.tool-file {
+  color: var(--md-primary-text);
+  font-size: var(--md-label-medium);
+  text-decoration: none;
+  border-radius: 4px;
+  padding: 0 2px;
+}
+.tool-file:hover {
+  text-decoration: underline;
+}
+
+.tool-summary {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+.tool-status {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.4px;
+}
+.status-running {
+  color: var(--md-primary-text);
+}
+.status-error {
+  color: var(--md-error);
+}
+
+/* 卡片头部的次级操作：M3 text button（透明底、primary 字、8px 圆角） */
+.tool-diff {
+  background: transparent;
+  color: var(--md-primary-text);
+  border: none;
+  border-radius: var(--md-radius-sm);
+  min-height: 26px;
+  padding: 0 8px;
+  font-size: var(--md-label-medium);
+  font-weight: 500;
+}
+.tool-diff:hover {
+  background: transparent;
+}
+.tool-undo {
+  color: var(--md-warning-text);
+}
+.tool-caret {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+}
+
+/* ---- IN / OUT：内嵌代码面（container-high + 8px + 等宽） ---- */
+
+.io-card {
+  margin: 8px 0 2px;
+  /* 用 1px 描边而不是灰底来划分 IN/OUT 区域（亮色下底就是卡片白） */
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-code);
+}
+.io-in {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+.io-out {
+  padding: 8px 12px;
+  /* 同一块代码面里不再叠第二层底，避免「灰上加灰」 */
+  background: transparent;
+}
+.io-label {
+  width: 30px;
+  font-size: var(--md-label-small);
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+  /* 小面积语义色：IN/OUT 是代码面的“标签”，用 secondary 让代码面有层次，
+     同时不会把正文染花 */
+  color: var(--md-secondary);
+}
+.io-pre {
+  font-family: var(--md-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--md-on-surface);
+}
+.tool-empty {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+/* 搜索命中 / OUT 高亮：M3 primary container 底 + 正文色字（对比度 ≥ 4.5:1） */
+mark {
+  background: var(--md-primary-container);
+  color: var(--md-on-surface);
+  border-radius: 2px;
+}
+
+/* ---- 通用次级按钮：M3 outlined button ---- */
+
+.btn-secondary {
+  background: transparent;
+  color: var(--md-primary-text);
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-radius-full);
+  min-height: 32px;
+  padding: 0 16px;
+  font-size: var(--md-body-medium);
+  font-weight: 500;
+  letter-spacing: 0.1px;
+  /* M3 按钮文字单行（`Compact now` / `Show N earlier messages` 会被窄窗折行） */
+  white-space: nowrap;
+}
+.btn-secondary:hover {
+  background: transparent;
+}
+
+/* ---- 输入框：M3 filled text field ---- */
+
+.composer {
+  /* M3 outlined text field（**四角** 12px 圆角）。
+     为什么不用 M3 的 filled 变体（顶部圆角 + 底部直角）：这个 composer 是「输入区 + 工具条
+     的一整块」，底部直角在浅色主题里看起来像被切了一刀（用户反馈“输入框下面不是圆角”）。
+     outlined 变体四角都是圆角，和内部工具条也更协调。
+     1px 边框用 `inset box-shadow` 而不是 `border`：inset 阴影会**贴着圆角**绘制，
+     focus 时从 1px 变 2px 也不会引起 1px 布局抖动。 */
+  border: none;
+  border-radius: var(--md-radius-md);
+  /* 亮色下是纯白（比画布更亮），暗色下是提亮一档的容器 */
+  background: var(--md-surface-field);
+  /* 注意：这里**故意不给 background 加 transition** —— 见 `.thought summary` 处的注释：
+     `color-mix()` 背景在过渡中会变成 oklab 中间值，一旦过渡时钟不推进，
+     输入框就会永远停在「起始色」（实测亮色主题下变成深灰底）。 */
+  box-shadow: inset 0 0 0 1px var(--md-outline-variant);
+}
+.composer:focus-within {
+  border-color: transparent;
+  /* 激活态的极淡主色浸润（4%）+ 2px 主色内描边 */
+  background: color-mix(in srgb, var(--md-primary) 4%, var(--md-surface-field));
+  box-shadow: inset 0 0 0 2px var(--md-primary-text);
+}
+
+.input {
+  /* 7/5：单行高度 = 18（line-height）+ 12 = 30px。原来 9/7 是 34px */
+  padding: 7px 14px 5px;
+  color: var(--md-on-surface);
+  font-family: var(--md-font);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+  max-height: 168px;
+}
+.input::placeholder {
+  color: var(--md-on-surface-variant);
+}
+/* 输入框的焦点由“底部 2px 主色指示线”表达（filled field 规范）；
+   这里去掉全局 2px outline，否则输入区会同时出现指示线与包围框两层焦点。 */
+.composer .input:focus,
+.composer .input:focus-visible {
+  outline: none;
+}
+/* 下拉 pill：焦点环画在容器边框上（:focus-within），触发按钮本身不再重复描边 */
+.select-pill .select-trigger:focus-visible {
+  outline: none;
+}
+
+.composer-bar {
+  gap: 2px;
+  /* 3px：32px 的发送键 + 上下各 3px = 38px 一条。原来 5px 是配 40px 发送键的 */
+  padding: 3px 8px;
+  border-top: 1px solid var(--md-outline-variant);
+}
+
+/* 工具条图标按钮：M3 icon button（32px 圆，状态层负责 hover） */
+.bar-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* 28px（不是 icon button 的 32px）：用户反馈“选择文件和命令太大了”，
+     这两个是次级入口，比发送键小一档更协调 */
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  /* 用主色而不是次要灰：工具条的图标不能是“一片灰” */
+  color: var(--md-primary-text);
+  font-size: 13px;
+  line-height: 1;
+  /* 窄窗口下工具栏按钮不允许被压缩（否则图标会挤出圆形） */
+  flex-shrink: 0;
+}
+.bar-icon:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+
+/* Filter chip（@ 上下文 / follow-up） */
+.pill-toggle {
+  /* dense chip：24px 高、左右 10px。与 .select-pill 保持同一档尺寸 */
+  min-height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+  /* 窄窗口下 chip 不允许被压缩（文字会被挤成两行） */
+  flex-shrink: 0;
+}
+.pill-toggle:hover {
+  background: transparent;
+}
+.pill-toggle.active {
+  /* 选中：primary container 底 + primary 字（M3 filter chip 的 selected 形态） */
+  background: var(--md-primary-container);
+  border-color: transparent;
+  color: var(--md-primary-text);
+}
+
+/* ---- 上下文 chip（`@`）：M3 Filter chip 的「选中对勾」----
+   为什么要有对勾：只靠底色深浅表达选中在暗色主题里几乎看不出来，
+   对勾是不依赖颜色的状态信号（色盲友好），也是 M3 filter chip 的标准形态。 */
+.pill-toggle {
+  /* 图标、`@`、文字三者的间距由 gap 统一控制 */
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pill-toggle .pill-check {
+  /* 未选中：宽度 0 + 透明，占位从 0 展开（不是 display:none，
+     那样无法做宽度过渡，chip 会突然变宽） */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  opacity: 0;
+  overflow: hidden;
+  transition:
+    width var(--md-dur-short3) var(--md-ease-standard),
+    opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+
+.pill-toggle.active .pill-check {
+  width: 14px;
+  opacity: 1;
+}
+
+/* `@` 用等宽感的字重：它是个符号，普通字重在小字号下偏细 */
+.pill-toggle .pill-at {
+  font-weight: 600;
+}
+
+.pill-toggle .pill-label {
+  /* 与 chip 的字号/字距一致（M3 label-medium + 0.5px tracking） */
+  letter-spacing: 0.4px;
+}
+
+/* 窄窗（≤430px）：模型名、thinking 档、权限模式已经占满一行，
+   这里退化成「@ + 对勾」的纯图标 chip，语义靠 title 兜底。 */
+/* ---- 输入工具条的窄窗收敛：保证发送键永远不被挤出圆角框 ----
+   截图事故：面板约 620px 宽时，"＋ / >_ / ✓@context / 模型名 / high / ⚡Full-auto / 发送"
+   加起来超过容器宽，而这些项都是 `flex-shrink: 0`，工具条既不换行也不收缩 ——
+   发送键直接被顶到输入框外面。
+
+   M3 的优先级：主操作永远可用。所以按下面的顺序让位：
+     发送键（不可让） > 权限模式 > 模型 > thinking > context 文字 > 图标
+   先把文字降级成图标/省略号，实在不够才换行（≤480px 的旧规则兜底）。 */
+.composer-bar {
+  /* 允许内部收缩：不加这条，nowrap 的 flex 容器会直接溢出而不是压缩子项 */
+  min-width: 0;
+}
+
+/* 模型 / thinking / 权限这些下拉胶囊：全局允许收缩 + 文字省略 */
+.composer-bar .select-pill {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.composer-bar .select-label {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ≤620px：context chip 退化成纯图标（@ + 对勾），省下约 70px。
+   430px 那条旧规则现在由这里覆盖（保留不冲突）。 */
+@media (max-width: 620px) {
+  .composer-bar .pill-toggle .pill-label {
+    display: none;
+  }
+}
+
+/* ≤520px：权限 chip 只留图标（⚡/🛡），模式名靠 title 提示；模型名再收一档 */
+@media (max-width: 520px) {
+  .composer-bar .perm-wrap .select-label {
+    display: none;
+  }
+  .composer-bar .select-label {
+    max-width: 120px;
+  }
+}
+
+@media (max-width: 430px) {
+  .pill-toggle .pill-label {
+    display: none;
+  }
+  .pill-toggle {
+    padding: 0 8px;
+  }
+}
+
+/* Filled button（发送） */
+.send-btn {
+  /**
+   * 32px（不是 40px）：这个按钮是 `.composer-bar` 里最高的元素，
+   * 它的直径直接决定整条的高度。40px 让工具条变成 50px 高，
+   * 加上输入区一共吃掉 100px 消息区（用户反馈「这一块也可以再压缩」）。
+   * 32px 仍然比旁边 28px 的 bar-icon / 24px 的 chips 大一号，主次关系不变。
+   */
+  width: 32px;
+  height: 32px;
+  border-radius: var(--md-radius-full);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border: none;
+  font-size: 18px;
+  line-height: 1;
+  box-shadow: none;
+}
+.send-btn:hover:not(:disabled) {
+  background: var(--md-primary-hover);
+}
+/* 禁用态用 12% 前景色容器 + 38% 前景色字（M3 disabled 规范），不要整体 opacity
+   —— opacity 会把按钮和背景一起变淡，在亮色主题下几乎看不见 */
+.send-btn:disabled {
+  background: color-mix(in srgb, var(--md-on-surface) 12%, transparent);
+  color: color-mix(in srgb, var(--md-on-surface) 38%, transparent);
+  opacity: 1;
+  cursor: default;
+}
+/* 运行中的停止按钮：outlined error */
+.send-btn.stop {
+  background: transparent;
+  color: var(--md-error);
+  border: 1px solid color-mix(in srgb, var(--md-error) 45%, transparent);
+  font-size: 12px;
+}
+
+/* ---- chips：M3 assist chip（outlined、8px 圆角） ---- */
+
+.queue-chip,
+.image-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 0 10px;
+  /* chip 的描边用 secondary 的 45%：比中性 outline 更有生气，但仍只是一条细线 */
+  border: 1px solid color-mix(in srgb, var(--md-secondary) 45%, transparent);
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.4px;
+}
+
+/* 队列 chip 右侧要塞一个 ×，覆盖上面共用的 10px 右内边距 */
+.queue-chip {
+  padding-right: 4px;
+}
+
+/**
+ * chip 内的「只删这一条」按钮。
+ *
+ * 16×16 的可点区域但只有 12px 的图标 —— 再小就点不准了。
+ * 平时 55% 不透明度（不抢正文注意力），hover 提亮并给一点底色。
+ */
+.queue-drop {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: 0.55;
+  cursor: pointer;
+}
+.queue-drop:hover {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.queue-drop:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--md-primary-text);
+  outline-offset: 1px;
+}
+.image-chip-thumb {
+  border-radius: 4px;
+  border: 1px solid var(--md-outline-variant);
+}
+.image-chips {
+  gap: 6px;
+}
+.composer .image-chips {
+  padding: 10px 14px 0;
+}
+.image-chip.clickable:hover {
+  background: transparent;
+  border-color: var(--md-primary-text);
+}
+
+@keyframes flashbg {
+  0% {
+    background: color-mix(in srgb, var(--md-primary-text) 32%, var(--md-primary-container));
+  }
+  100% {
+    background: var(--md-primary-container);
+  }
+}
+
+/* ==========================================================================
+   4. Material Design 3 skin（S3）—— 浮层、菜单、对话框、面板
+   ==========================================================================
+   M3 的层级语言：
+     - Menu / Popup：container 底 + elev-2 + 12px 圆角，进场 fade + scale(0.96→1)；
+     - Side sheet / 大面板：container 底 + elev-2 + 16px 圆角，标题栏 56px；
+     - Dialog：container-high 底 + elev-3 + 28px 圆角 + 24px 内边距。
+
+   不动的东西（事故修复，见任务书第 11 节）：
+     - `.mention-popup > *` 的 `flex-shrink: 0`（否则条目被压缩、文字重叠）；
+     - `.mention-group` 不加 sticky；
+     - z-index 分层：`.panel-backdrop` 30 < 面板 31 < `.stats-pop` 32；
+     - `.perm-modal` 45 < `.confirm-overlay` 46 < `.lightbox` 60。 */
+
+/* M3 的 Menu 从**触发元素**方向展开，而不是从中心放大：
+   `transform-origin` 要和弹出方向一致，否则动画看起来像「凭空冒出」。 */
+
+/* 菜单 / 对话框进场：fade + 小幅度缩放（M3 standard） */
+@keyframes md-menu-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes md-dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes md-scrim-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 输入框上方的 @ / 命令补全菜单：从底边往上展开 */
+.mention-popup {
+  transform-origin: bottom center;
+}
+/* 工具条 pill 下方的下拉菜单：从顶边往下展开 */
+.dropdown-menu {
+  transform-origin: top center;
+}
+
+/* ---- 会话历史（🕘）：M3 side sheet / menu 形态 ---- */
+
+.history-pop {
+  /* header 加高到 56px（M3 top app bar），浮层从 56 + 8 处开始 */
+  top: 64px;
+  right: 12px;
+  /* 浮层用「卡片面色」：亮色纯白、暗色提亮，不再是一块灰蓝 */
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-lg);
+  box-shadow: var(--md-elev-2);
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+}
+
+.history-search {
+  min-height: 56px;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+/* 搜索区的焦点由容器背景染色表达（而不是输入框自身的方角 outline） */
+.history-search:focus-within {
+  background: color-mix(in srgb, var(--md-primary) 4%, var(--md-surface-container));
+}
+.history-input:focus-visible {
+  outline: none;
+}
+.history-search-icon {
+  color: var(--md-on-surface-variant);
+}
+.history-input {
+  color: var(--md-on-surface);
+  font-family: var(--md-font);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+}
+.history-input::placeholder {
+  color: var(--md-on-surface-variant);
+}
+
+.history-list {
+  padding: 8px;
+}
+.history-empty {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  padding: 12px;
+}
+
+.history-row {
+  min-height: 44px;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--md-radius-md);
+  cursor: pointer;
+}
+/* `.history-row.selected` 的选中样式统一在基础层定义（与 .tree-current 同一套），
+   这里不再覆盖背景色，否则两个面板会各有一套「当前行」的视觉。 */
+.history-title {
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+}
+.history-time {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+.history-row.selected .history-time {
+  color: var(--md-on-surface-variant);
+  opacity: 1;
+}
+.history-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: var(--md-radius-full);
+  color: var(--md-on-surface-variant);
+}
+.history-del:hover {
+  opacity: 1;
+  color: var(--md-on-surface);
+}
+
+/* 内联删除确认：M3 error container 横幅 */
+.history-confirm {
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  background: var(--md-error-container);
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+/* ---- 下拉选择 pill：M3 dropdown chip + menu ---- */
+
+.select-pill {
+  /* 24px = M3 的 dense chip 高度。之前 28px 配 11px 字，上下留白比字还高，
+     在 350~600px 的面板里挤成一排"胖胶囊"（用户反馈「这几个按钮太大了」）。 */
+  min-height: 24px;
+  padding: 0 8px;
+  /* 淡主色描边 + 极淡主色底：白底灰边的观感太“灰”，这里让控件本身带一点品牌色 */
+  border: 1px solid color-mix(in srgb, var(--md-primary-text) 22%, transparent);
+  border-radius: var(--md-radius-sm);
+  background: color-mix(in srgb, var(--md-primary-text) 6%, var(--md-surface-field));
+  transition: border-color var(--md-dur-short) var(--md-ease-standard);
+}
+.select-pill:focus-within {
+  border-color: var(--md-primary-text);
+  background: var(--md-primary-container);
+}
+/* 权限模式（bare）：无边框，但保留同款淡底，避免成为工具条里唯一一块“灰字” */
+.select-pill.select-bare {
+  border-color: transparent;
+  background: color-mix(in srgb, var(--md-primary-text) 6%, var(--md-surface-field));
+  padding-left: 8px;
+}
+.select-pill.select-bare:hover {
+  background: transparent;
+}
+.select-trigger {
+  gap: 4px;
+  /* 与 .select-pill 一起降到 dense chip 的 24px（否则会把父级重新撑高） */
+  min-height: 24px;
+  padding: 0;
+  /* 用正文色而不是 on-surface-variant：12px 小字 + 浅灰胶囊底时，
+     次要文字色（#717171）在亮色主题下会显得“发甸”，可读性差。 */
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.3px;
+}
+.select-pill.open .select-trigger {
+  color: var(--md-on-surface);
+}
+.select-label {
+  max-width: 200px;
+}
+
+.dropdown-menu {
+  padding: 8px;
+  min-width: 100%;
+  max-width: 340px;
+  max-height: 300px;
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-md);
+  box-shadow: var(--md-elev-2);
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+  /* M3 menu 与锚点之间留 8px */
+  bottom: calc(100% + 8px);
+}
+.dropdown-menu.drop-down {
+  top: calc(100% + 8px);
+  bottom: auto;
+}
+/* M3 menu 条目高 48px；这里采用官方 dense menu 尺度（40px 触控高度），
+   因为下拉挂在输入框工具条上，48px × 十几个模型会把菜单顶出可视区。 */
+.dropdown-row {
+  display: flex;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 12px;
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+}
+.dropdown-row:hover {
+  background: transparent;
+}
+.dropdown-row.selected {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+  font-weight: 500;
+}
+
+/* ---- @ / 命令补全菜单：M3 menu + list item ---- */
+
+.mention-popup {
+  padding: 4px;
+  /* 与输入框**同宽、左右对齐**（参考 IDE 风格的文件选择器）：
+     left/right 都取 composer 的水平内边距，而不是 wrap 的 12px，
+     否则菜单会比输入框向左突出，看起来是歪的。 */
+  left: var(--composer-pad, 12px);
+  right: var(--composer-pad, 12px);
+  width: auto;
+  max-height: 300px;
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-md);
+  box-shadow: var(--md-elev-2);
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+  /* 菜单与下方输入框之间留 8px（M3 menu 与锚点的间距） */
+  margin-bottom: 8px;
+}
+
+.mention-item,
+.mention-popup .mention-item {
+  /* 紧凑条目：一行 32px（IDE 列表密度），左右 10px */
+  min-height: 32px;
+  padding: 6px 10px;
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface);
+  font-family: var(--md-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+}
+/* 文件菜单（没有分组标题）在每行前面加一个文件图标；命令菜单不加（命令名自带 `/`） */
+.mention-popup:not(:has(.mention-group)) .mention-item::before {
+  content: "📄";
+  margin-right: 8px;
+  font-size: 12px;
+  opacity: 0.75;
+}
+/* 悬停 / 键盘移动：整行主色底 + on-primary 文字（参考 IDE 的列表选中态） */
+.mention-item:hover {
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.mention-item:hover .cmd-desc {
+  color: var(--md-on-primary);
+}
+
+/*
+ * 组标题：M3 的 label-small（11px / 大写 / 宽字距）+ 右侧 1px 分隔线。
+ * 仍然**不能**用 sticky（多个 sticky 在 flex 列容器里会互相遮挡）。
+ */
+.mention-group {
+  gap: 8px;
+  padding: 8px 10px 4px;
+  font-size: var(--md-label-small);
+  line-height: 14px;
+  font-weight: 500;
+  letter-spacing: 0.5px;
+  text-transform: uppercase;
+  /* 组标题用 secondary：菜单里唯一可以“带颜色”的文字层级 */
+  color: var(--md-secondary);
+  background: transparent;
+  border-top: 1px solid var(--md-outline-variant);
+  border-left: none;
+}
+.mention-group:first-child {
+  border-top: none;
+  padding-top: 8px;
+}
+.mention-group::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  margin-left: 8px;
+  background: var(--md-outline-variant);
+}
+.mention-popup .cmd-desc,
+.cmd-desc {
+  color: var(--md-on-surface-variant);
+}
+
+/* ---- 权限对话框：M3 Dialog（28px 圆角 / 24px 内边距 / container-high） ---- */
+
+.perm-modal {
+  padding: 24px;
+  /* M3 scrim：32% 黑，**不做 backdrop-filter**（任务书禁止毛玻璃；
+     它还会在窄面板上强制每帧重绘） */
+  background: var(--md-scrim);
+  backdrop-filter: none;
+  animation: md-scrim-in var(--md-dur-short4) var(--md-ease-standard-decelerate) backwards;
+}
+
+.permission {
+  padding: 24px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-xl);
+  background: var(--md-surface-container-high);
+  box-shadow: var(--md-elev-3);
+  animation: md-dialog-in var(--md-dur-medium1) var(--md-ease-emphasized-decelerate) backwards;
+}
+.permission.confirm-danger {
+  box-shadow: var(--md-elev-3), inset 4px 0 0 var(--md-error);
+}
+
+.perm-titlebar {
+  gap: 8px;
+  min-height: 32px;
+}
+.perm-title {
+  font-size: var(--md-title-medium);
+  line-height: 22px;
+  font-weight: 500;
+  letter-spacing: 0.15px;
+  color: var(--md-on-surface);
+}
+.perm-tool {
+  padding: 2px 8px;
+  border-radius: var(--md-radius-sm);
+  /* 小面积 tertiary 点缀（紫）：让对话框不只是“一片灰 + 一个蓝按钮” */
+  background: var(--md-tertiary-container);
+  color: var(--md-tertiary);
+  font-family: var(--md-font-mono);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+}
+.perm-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: none;
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  transition: transform var(--md-dur-medium) var(--md-ease-standard);
+}
+.perm-toggle:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+.perm-toggle.open {
+  transform: rotate(180deg);
+}
+
+.perm-detail {
+  margin-top: 12px;
+}
+/* 待审内容：dialog 里再低一档的内嵌代码面（container），无左侧彩条 */
+.perm-cmd {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 200px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-code);
+  color: var(--md-on-surface);
+  font-family: var(--md-font-mono);
+  font-size: 12px;
+  line-height: 18px;
+  opacity: 1;
+}
+
+/* 选项：M3 List item（48px 高 / 12px 圆角 / 选中 = primary container） */
+.perm-options {
+  gap: 4px;
+  margin-top: 16px;
+}
+.perm-option {
+  min-height: 44px;
+  gap: 10px;
+  padding: 6px 14px;
+  border: 1px solid transparent;
+  border-radius: var(--md-radius-md);
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+}
+.perm-option:hover {
+  background: transparent;
+  border-color: transparent;
+}
+.perm-option.selected {
+  background: var(--md-primary-container);
+  border-color: transparent;
+  color: var(--md-on-primary-container);
+  font-weight: 500;
+}
+/* 序号用 M3 的 circular badge：未选中描边、选中填充主色 */
+.perm-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-radius-full);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+  font-variant-numeric: tabular-nums;
+  opacity: 1;
+}
+.perm-option.selected .perm-num {
+  border-color: transparent;
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  opacity: 1;
+}
+
+/* 「告诉 pi 换个做法」：同上 filled text field */
+.perm-note {
+  min-height: 44px;
+  margin-top: 16px;
+  padding: 10px 14px;
+  border: none;
+  /* 与 composer 一致：四角圆角 + 1px 内描边（inset 阴影贴圆角，focus 加粗不抖动） */
+  border-radius: var(--md-radius-md);
+  background: var(--md-surface-field);
+  color: var(--md-on-surface);
+  font-family: var(--md-font);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  outline: none;
+  box-shadow: inset 0 0 0 1px var(--md-outline-variant);
+}
+.perm-note::placeholder {
+  color: var(--md-on-surface-variant);
+}
+/* 焦点由 2px 底部指示线表达（filled field 规范）；去掉全局 outline 避免双层框 */
+.perm-note:focus,
+.perm-note:focus-visible {
+  border-color: transparent;
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--md-primary-text);
+}
+
+.perm-esc {
+  margin-top: 12px;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+.perm-actions {
+  gap: 8px;
+  margin-top: 20px;
+}
+
+/* M3 filled button / outlined button 的统一高度与形状 */
+.btn-allow {
+  min-height: 36px;
+  padding: 0 24px;
+  border-radius: var(--md-radius-full);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  border: none;
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+  letter-spacing: 0.1px;
+}
+.btn-allow:hover {
+  background: var(--md-primary-hover);
+}
+.btn-deny {
+  min-height: 36px;
+  padding: 0 20px;
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-primary-text);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+}
+.btn-deny:hover {
+  background: transparent;
+}
+
+.btn-always {
+  min-height: 32px;
+  padding: 0 12px;
+  border: none;
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-primary-text);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+}
+.btn-always:hover {
+  background: transparent;
+  text-decoration: none;
+}
+
+/* 已解决 / 过期：文字 + 图标双重表达（不只靠颜色） */
+.permission-outcome {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+  color: var(--md-on-surface-variant);
+}
+.permission-allowed .permission-outcome {
+  color: var(--md-success-text);
+}
+.permission-denied .permission-outcome,
+.permission-expired .permission-outcome {
+  color: var(--md-error);
+}
+.permission-allowed .permission-outcome::before {
+  content: "✓";
+}
+.permission-denied .permission-outcome::before,
+.permission-expired .permission-outcome::before {
+  content: "✕";
+}
+.permission-review-hint {
+  margin-top: 8px;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+/* 头像 / 状态图标：M3 圆形容器 */
+.perm-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--md-radius-full);
+  background: var(--md-surface-container);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+}
+.perm-icon-allowed {
+  background: color-mix(in srgb, var(--md-success) 18%, transparent);
+  color: var(--md-success-text);
+}
+.perm-icon-denied,
+.perm-icon-expired {
+  background: var(--md-error-container);
+  color: var(--md-error);
+}
+
+/* ---- 确认框：与权限卡同一套 Dialog 形态 ---- */
+
+.confirm-overlay {
+  padding: 24px;
+  background: var(--md-scrim);
+  backdrop-filter: none;
+  animation: md-scrim-in var(--md-dur-short4) var(--md-ease-standard-decelerate) backwards;
+}
+.confirm-overlay .permission {
+  width: min(480px, 100%);
+  box-shadow: var(--md-elev-3);
+}
+
+/* 确认框正文：普通文本块（container 底 + 8px 圆角） */
+.perm-msg {
+  margin: 16px 0 0;
+  padding: 10px 14px;
+  /* 确认框正文：透明底 + 1px 边（对话框本身是 container-high），不铺第二层灰 */
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-on-surface);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+}
+
+/* 确认按钮：默认 filled；危险动作改成 outlined error
+   （暗色主题的 errorForeground 很浅，白字压在其上对比度不够，所以不填充） */
+.confirm-go {
+  min-height: 36px;
+  padding: 0 24px;
+  border: 1px solid transparent;
+  border-radius: var(--md-radius-full);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+}
+.confirm-go:hover {
+  background: var(--md-primary-hover);
+}
+.confirm-go.danger {
+  background: transparent;
+  color: var(--md-error);
+  border-color: color-mix(in srgb, var(--md-error) 45%, transparent);
+}
+.confirm-go.danger:hover {
+  background: transparent;
+}
+
+.btn-danger {
+  min-height: 36px;
+  padding: 0 20px;
+  border: 1px solid color-mix(in srgb, var(--md-error) 45%, transparent);
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-error);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 500;
+}
+.btn-danger:hover {
+  background: transparent;
+}
+
+/* ---- 工具条面板：M3 浮层（16px 圆角 + elev-2 + 56px 标题栏） ---- */
+
+.flags-panel,
+.session-tree {
+  top: 64px;
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-lg);
+  box-shadow: var(--md-elev-2);
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+}
+
+.flags-panel {
+  gap: 12px;
+  padding: 12px 16px;
+  /* 旧的「一条下边线」由浮层边框取代 */
+  border-bottom: 1px solid var(--md-outline-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+.flags-panel label {
+  gap: 6px;
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+}
+.flags-panel input[type="checkbox"] {
+  accent-color: var(--md-primary);
+}
+
+.tree-header {
+  min-height: 56px;
+  gap: 4px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  font-size: var(--md-title-medium);
+  line-height: 22px;
+  font-weight: 500;
+  letter-spacing: 0.15px;
+  /* 浮层标题与 app bar 标题保持一致（强调色） */
+  color: var(--md-primary-text);
+}
+.tree-count {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 400;
+}
+.tree-body {
+  padding: 8px;
+}
+/* 行高用 M3 list item 的 dense 尺寸（40px），长树才装得下；深度缩进仍由内联 paddingLeft 给 */
+.tree-row {
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 10px;
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+}
+.tree-row:hover {
+  background: transparent;
+}
+/* 旧的「叶子 / active 淡蓝底」在上百行的树里会让半屏都发蓝；
+   只保留当前叶子一条强调（淡主色底 + 左条，与 `.history-row.selected` 同一套，
+   定义在基础层；这里不再重复声明背景色 —— 两处各写一套会让它们悄悄跑偏）。 */
+/**
+ * 只有 `.tree-active` 需要在这里清掉旧底色。
+ *
+ * `.tree-leaf` 不能整体写 `background: transparent` —— 当前叶子同时带
+ * `tree-leaf` 和 `tree-current` 两个 class，同特异性下后写的会把
+ * current 的淡主色底盖掉（实测：当前行只剩左侧色条，底色没了）。
+ * 基础层已经有 `.tree-leaf:not(.tree-current)` 处理这个。
+ */
+.tree-active {
+  background: transparent;
+}
+.tree-row[data-depth]::before {
+  /* outline-variant 是 12% 前景色，太淡；引导线用 22% 的 on-surface-variant */
+  background: color-mix(in srgb, var(--md-on-surface-variant) 22%, transparent);
+}
+.tree-role {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+}
+.tree-text {
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+}
+.tree-badge {
+  padding: 0 8px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+}
+/* 行内操作：M3 text button（默认隐藏，hover / 聚焦时现形） */
+.tree-btn {
+  min-height: 24px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-primary-text);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+  font-weight: 500;
+}
+
+/**
+ * fork / edit+resend / rewind 的「处理中」提示。
+ *
+ * 这三步都要走一次宿主的 `prompt(/vscode-nav)` + reload + tree（timeout 60s），
+ * 没有反馈的话用户完全分不清「在跑」还是「卡死」（实测反馈）。
+ *
+ * 用文字 + 小圆环而不是只有圆环：这个面板里已经有时间线的圆点、树的 role 图标，
+ * 再来一个光转不说话的圈太容易和「状态点」混淆。
+ */
+.tree-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  color: var(--md-primary-text);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+  font-weight: 500;
+  /* 和旁边的 tree-btn 同高，切换时不跳动 */
+  min-height: 24px;
+}
+
+/**
+ * 小圆环：只转 border-top 的颜色。
+ *
+ * 只改 `border-color`（不改宽高/位置）→ 不会触发重排；
+ * 12px 的尺寸让它和 14px 的文字大概齐高。
+ */
+.tree-spinner {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  border: 2px solid color-mix(in srgb, currentColor 25%, transparent);
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: tree-spin var(--md-dur-loop-spin) var(--md-ease-linear) infinite;
+}
+@keyframes tree-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+/* 尊重「减少动态效果」：改成呼吸，而不是转 */
+@media (prefers-reduced-motion: reduce) {
+  .tree-spinner {
+    animation: pulse var(--md-dur-loop-breathe) var(--md-ease-breathe) infinite;
+  }
+}
+
+/* ---- 搜索条：M3 Search bar（全圆角 / container-high / focus 提升） ---- */
+
+.search-bar {
+  top: 64px;
+  right: 12px;
+  gap: 4px;
+  padding: 0 8px 0 16px;
+  min-height: 44px;
+  width: min(340px, calc(100% - 24px));
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-xl);
+  box-shadow: var(--md-elev-1);
+  transition: box-shadow var(--md-dur-medium) var(--md-ease-standard);
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+}
+.search-bar:focus-within {
+  box-shadow: var(--md-elev-2);
+  border-color: var(--md-primary-text);
+}
+/* 焦点状态由 search bar 容器（边框 + 高程）表达，输入框内部不再套一层 outline */
+.search-bar .history-input:focus-visible {
+  outline: none;
+}
+.search-count {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+/* ---- 上下文压力条 / 队列 / 通知 / 变更条：M3 banner + assist chip ---- */
+
+.pressure-bar {
+  gap: 8px;
+  margin: 0 12px 8px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--md-warning) 45%, transparent);
+  border-radius: var(--md-radius-sm);
+  background: color-mix(in srgb, var(--md-warning) 10%, transparent);
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+
+.queue-bar {
+  gap: 6px;
+  /* 只调上下：左边距由基础层统一给 48px（对齐消息内容列） */
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.queue-clear {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: var(--md-radius-sm);
+  color: var(--md-primary-text);
+  font-size: var(--md-label-medium);
+  font-weight: 500;
+}
+
+.notices {
+  /* 同上：只调上下，左边距保持基础层的 48px */
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.notice {
+  padding: 4px 0;
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+}
+.notice-error {
+  color: var(--md-error);
+}
+.notice-older summary {
+  color: var(--md-primary-text);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  padding: 4px 0;
+}
+
+.changed-files {
+  /* 只调上下：左边距由基础层统一给 48px（对齐消息内容列），
+     这里再写 `padding: 4px 12px` 会把它覆盖掉 —— 就是"按钮戳出时间线"的原因。 */
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.changed-toggle {
+  min-height: 28px;
+  padding: 0 8px;
+  border: none;
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  color: var(--md-primary-text);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+}
+.changed-list {
+  gap: 2px;
+  padding: 4px 0;
+}
+/**
+ * 一行 = 「文件名（点开看 diff）」 + 「打开文件图标」。
+ *
+ * hover 背景画在 `.changed-row` 上而不是 `.changed-item` 上 ——
+ * 否则整行只有文字区域有底色，右侧的图标孤零零浮在外面。
+ */
+.changed-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--md-radius-sm);
+}
+.changed-row:hover {
+  background: color-mix(in srgb, var(--md-primary) 8%, transparent);
+}
+.changed-item {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface);
+  font-family: var(--md-font-mono);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  text-align: left;
+  /* 长路径省略而不是换行：列表每行必须等高，否则滚动位置会跳 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.changed-item:hover {
+  /* 底色由 .changed-row 提供，这里不要再叠一层 */
+  background: transparent;
+}
+
+/**
+ * 「打开文件」次级入口。
+ *
+ * 为什么不是二选一：diff 回答了「这次改了什么」，但改不了代码。
+ * 想直接编辑时点这个图标 —— 平时低不透明度，不跟文件名抢注意力。
+ */
+.changed-open {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-right: 4px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  /* 0.35 而不是 0：完全隐藏的话没人知道这里有个「打开文件」入口 —— */
+  /* 可发现性优先于「不打扰」，反正它会随整行 hover 变亮 */
+  opacity: 0.35;
+  cursor: pointer;
+  transition: opacity var(--md-dur-short3) var(--md-ease-standard);
+}
+/* 整行 hover / 键盘聚焦时提亮 */
+.changed-row:hover .changed-open,
+.changed-open:focus-visible {
+  opacity: 1;
+}
+.changed-open:hover {
+  background: color-mix(in srgb, var(--md-primary) 14%, transparent);
+  color: var(--md-primary-text);
+}
+
+/* ---- 统计气泡：M3 menu（container + elev-2） ---- */
+
+.stats-pop {
+  right: 12px;
+  bottom: 40px;
+  width: 320px;
+  padding: 12px 16px;
+  background: var(--md-surface-card);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-md);
+  box-shadow: var(--md-elev-2);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  animation: md-menu-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) backwards;
+}
+.stats-row {
+  padding: 6px 0;
+}
+.stats-row > span:first-child {
+  color: var(--md-on-surface-variant);
+}
+.stats-note {
+  padding: 0 0 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid var(--md-outline-variant);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-small);
+  line-height: 14px;
+}
+
+/* ---- 底部「跳到最新」：M3 FAB（small） ---- */
+
+.jump-bottom {
+  width: 40px;
+  height: 40px;
+  /* M3 small FAB：primary container 底 + 主色图标，一眼能看出“可点”，也不再是灰块 */
+  border: 1px solid color-mix(in srgb, var(--md-primary-text) 25%, transparent);
+  background: var(--md-primary-container);
+  color: var(--md-primary-text);
+  font-size: 16px;
+  box-shadow: var(--md-elev-1);
+}
+.jump-bottom:hover {
+  border-color: var(--md-primary-text);
+  background: var(--md-primary-container);
+}
+
+/* ---- 图片大图预览：遮罩 + 12px 圆角 ---- */
+
+.lightbox {
+  background: rgba(0, 0, 0, 0.72);
+}
+.lightbox-img {
+  border-radius: var(--md-radius-md);
+  box-shadow: var(--md-elev-3);
+}
+
+/* ---- 并行会话标签：M3 filter chip ---- */
+
+.tab-strip {
+  gap: 6px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+.tab-chip {
+  min-height: 30px;
+  gap: 2px;
+  padding: 0 4px 0 12px;
+  border: 1px solid var(--md-outline);
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+}
+.tab-chip.active {
+  background: var(--md-primary-container);
+  border-color: transparent;
+}
+.tab-label {
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+}
+.tab-close,
+.tab-new {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--md-radius-full);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+}
+.tab-close:hover,
+.tab-new:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+
+/* ==========================================================================
+   5. Material Design 3 skin（S4 + S5）—— app bar / footer / markdown / 收尾
+   ========================================================================== */
+
+/* ---- Top app bar：56px 高 + surface 底 + 1px 分割线 ---- */
+
+.header {
+  /**
+   * 高度对齐 VS Code 自己的标题栏（编辑器 tab 栏约 35px），不要按 M3 的
+   * small top app bar（64dp）来 —— 那是移动端的尺寸，桌面上面板本来就不高，
+   * 56px 的头会把消息区挤掉一大截（用户反馈「高度太大，挤占内容显示区域」）。
+   *
+   * 36px = 28px 的 icon button + 上下各 4px 余量，按钮仍然好点。
+   */
+  min-height: 36px;
+  gap: 2px;
+  padding: 0 8px;
+  background: var(--md-surface);
+  border-bottom: 1px solid var(--md-outline-variant);
+}
+
+.header-title {
+  margin-right: 4px;
+  /* app bar 标题用强调色：M3 里标题通常用 on-surface，但这里是整个面板唯一的
+     “品牌位”，用强调色能让头部不至于和灰板糊在一起 */
+  color: var(--md-primary-text);
+  font-size: var(--md-title-medium);
+  line-height: 22px;
+  font-weight: 500;
+  letter-spacing: 0.15px;
+}
+
+/*
+ * 会话名：现在是个按钮（点击重命名），所以要抹掉 button 的默认外观，
+ * 让它看起来仍然像标题旁边的一段文字。
+ */
+.header-model {
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.4px;
+  max-width: 30%;
+  /* 窄到 spacer 被压为 0 时，模型名与第一个工具栏按钮之间仍要留一点间距 */
+  margin-right: 8px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--md-radius-sm);
+  background: transparent;
+  text-align: left;
+  /* 长标题省略而不是换行：header 高度是固定的 36px */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.header-model:hover {
+  background: color-mix(in srgb, var(--md-primary) 10%, transparent);
+  color: var(--md-on-surface);
+}
+/* 没命名时用更淡的颜色，避免和真实标题混淆 */
+.header-model-empty {
+  opacity: 0.6;
+  font-style: italic;
+}
+
+/*
+ * 改名时的输入框：占位和 `.header-model` 一致，切换时不跳动。
+ * 用主色描边明确「现在可以打字」。
+ */
+.header-rename {
+  /**
+   * 用固定宽度而不是 `max-width: 30%`。
+   *
+   * `<input>` 不会按内容自适应（那是 `size` 属性的事），单靠 max-width 时
+   * 它会落在浏览器默认的 size=20 上，编辑长标题只能看到前半截
+   * （截图验证：显示到「UI 布」就截断了）。320px 够放下常见标题，
+   * 同时用 min() 保证窄面板下不溢出。
+   */
+  width: min(320px, 34%);
+  padding: 2px 6px;
+  border: 1px solid var(--md-primary-text);
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-field);
+  color: var(--md-on-surface);
+  font-family: inherit;
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.4px;
+  outline: none;
+}
+
+/* 连接状态点：直接映射到语义色角色 */
+.dot {
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  background: var(--md-on-surface-variant);
+}
+.dot-idle {
+  background: var(--md-success);
+}
+.dot-running,
+.dot-starting {
+  background: var(--md-primary);
+}
+.dot-error,
+.dot-missing {
+  background: var(--md-error);
+}
+
+/* M3 icon button：32px 高、全圆角；带文字的（面板头部的 HTML / MD）用 min-width
+   + 左右内边距变成胶囊，不能写死 width，否则文字会被截断。 */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: auto;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-on-surface-variant);
+  font-size: 12px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.icon-btn:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+
+/* 窄窗口（≤400px）：工具栏按钮 + 标题 + 模型名会挤不下 350px 宽。
+   M3 的做法是隐藏非关键信息（模型名），保留全部功能入口（按钮一个不能藏）。 */
+@media (max-width: 400px) {
+  .header {
+    padding: 0 4px;
+    gap: 0;
+  }
+  .header-model {
+    display: none;
+  }
+  .header-title {
+    margin-right: 2px;
+  }
+  /* 极窄窗：footer 的模型名隐藏（header 已有语义信息），
+     保证 token / 成本 / 上下文进度条不折行 */
+  .session-name {
+    display: none;
+  }
+  /* 极窄窗（≤400px）：再降一档尺寸，避免输入工具条被拆成三行
+     （三项模型/思考/权限胶囊 + 运行中 stop/send 在 350px 下真的挤不下） */
+  .bar-icon {
+    width: 24px;
+    height: 24px;
+  }
+  .send-btn {
+    width: 32px;
+    height: 32px;
+    font-size: 16px;
+  }
+  .pill-toggle {
+    padding: 0 6px;
+    font-size: var(--md-label-small);
+  }
+  /* 权限模式的 🛡/⚡ 图标与下拉里的 Ask/Full-auto 重复，极窄时只留文字 */
+  .perm-select-icon {
+    display: none;
+  }
+  .composer-bar .select-label {
+    max-width: 76px;
+  }
+}
+
+/* ---- Banner：M3 banner 卡片（8px 圆角 + outlined） ---- */
+
+.banner {
+  gap: 12px;
+  min-height: 44px;
+  margin: 8px 12px 0;
+  padding: 8px 12px 8px 16px;
+  background: var(--md-surface-container-high);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  color: var(--md-on-surface);
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.25px;
+}
+.banner-error {
+  background: var(--md-error-container);
+  border-color: color-mix(in srgb, var(--md-error) 35%, transparent);
+  color: var(--md-on-error-container);
+}
+.banner button {
+  min-height: 32px;
+  margin-left: auto;
+  padding: 0 16px;
+  border: none;
+  border-radius: var(--md-radius-full);
+  background: var(--md-primary);
+  color: var(--md-on-primary);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  font-weight: 500;
+  flex-shrink: 0;
+  /* M3 按钮文字不折行（窄窗下“Compact now”挤成两行会抬高整条 banner） */
+  white-space: nowrap;
+}
+
+/* ---- Bottom bar（footer）：label-medium + 分割线 + primary 进度条 ---- */
+
+.footer {
+  gap: 8px;
+  min-height: 36px;
+  padding: 0 16px;
+  border-top: 1px solid var(--md-outline-variant);
+  background: var(--md-surface);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 14px;
+  letter-spacing: 0.4px;
+  /* bottom bar 的文字不折行（折行会把整条 bar 抬高、挤压消息区） */
+  white-space: nowrap;
+}
+
+.stats-line {
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 上下文用量：M3 linear progress（4px 轨道、圆角、primary 填充） */
+.ctx-meter {
+  gap: 6px;
+  min-height: 26px;
+  padding: 0 8px;
+  border-radius: var(--md-radius-full);
+  color: var(--md-on-surface-variant);
+  font-size: inherit;
+}
+.ctx-meter:hover {
+  background: transparent;
+  color: var(--md-on-surface);
+}
+.ctx-bar {
+  width: 48px;
+  height: 4px;
+  border-radius: var(--md-radius-full);
+  background: var(--md-outline-variant);
+  overflow: hidden;
+}
+.ctx-bar > span {
+  border-radius: var(--md-radius-full);
+  background: var(--md-primary-text);
+}
+/* 压力档位仍保留语义色（旁边同时有百分比文字，不靠颜色单独传达信息） */
+.ctx-mid .ctx-bar > span {
+  background: var(--md-warning);
+}
+.ctx-high .ctx-bar > span {
+  background: var(--md-error);
+}
+.ctx-high {
+  color: var(--md-error);
+}
+
+/* ---- markdown：按 M3 类型尺度与间距重排 ---- */
+
+.markdown {
+  color: var(--md-on-surface);
+  /* 正文用 body-medium 13/18；不再用「比 UI 小一档」的 0.92em（多套 em 嵌套后会变成 11px） */
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  letter-spacing: 0.2px;
+}
+
+.markdown p {
+  margin: 0 0 8px;
+}
+
+.markdown h1,
+.markdown h2,
+.markdown h3,
+.markdown h4 {
+  margin: 16px 0 8px;
+  line-height: 1.35;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--md-on-surface);
+}
+.markdown h1 {
+  font-size: var(--md-headline-small);
+  line-height: 26px;
+}
+.markdown h2 {
+  font-size: 17px;
+  line-height: 24px;
+}
+.markdown h3 {
+  font-size: var(--md-title-medium);
+  line-height: 22px;
+}
+.markdown h4 {
+  font-size: var(--md-body-medium);
+  line-height: 18px;
+  font-weight: 600;
+}
+
+.markdown > :first-child {
+  margin-top: 0;
+}
+/* 流式输出时最后一段不应该把内容顶高（滚动贴底会因此多滚 8px） */
+.markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.markdown pre {
+  margin: 8px 0;
+  padding: 10px 14px;
+  border: 1px solid var(--md-outline-variant);
+  border-radius: var(--md-radius-sm);
+  /* 白底 + 细边，而不是灰块（用户反馈“回答里有些背景色还是灰的”） */
+  background: var(--md-surface-code);
+  line-height: 18px;
+}
+.markdown code {
+  font-family: var(--md-font-mono);
+  font-size: 1em;
+  color: var(--md-on-surface);
+}
+.markdown pre code {
+  font-size: 12px;
+  line-height: 18px;
+}
+.markdown :not(pre) > code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  /* 极淡的主色底：既能标出“这是代码标识”，又不会是一小块灰 */
+  background: color-mix(in srgb, var(--md-primary-text) 10%, var(--md-surface));
+  font-size: 1em;
+}
+
+.markdown a {
+  color: var(--md-primary-text);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.markdown ul,
+.markdown ol {
+  margin: 8px 0;
+  padding-left: 24px;
+}
+.markdown li {
+  margin: 2px 0;
+}
+.markdown li::marker {
+  color: var(--md-on-surface-variant);
+}
+
+/* 表格：M3 用「水平分隔线」而不是四边网格，表头降一级为 label-medium。
+   宽表格必须自己横向滚动（`display: block` + `overflow-x: auto`），
+   否则会把整页面擑宽、在窄侧边栏里把发送按钮挤出可视区。 */
+.markdown table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  /* 单元格不折行：表格宽度由内容决定，超出容器时在表格内部横滚，
+     而不是把「阶段」这种短表头挤成竖排、把整页面擑宽 */
+  white-space: nowrap;
+  margin: 12px 0;
+  border-collapse: collapse;
+}
+.markdown th,
+.markdown td {
+  padding: 6px 12px;
+  border: none;
+  border-bottom: 1px solid var(--md-outline-variant);
+  line-height: 18px;
+  text-align: left;
+}
+.markdown th {
+  /* 表头用 secondary container 而不是灰：表格是 markdown 里面积最大的“块”，
+     染上语义色后整条回答不再是一整片灰。文字仍是正文色，对比度不受影响。 */
+  background: var(--md-secondary-container);
+  color: var(--md-on-surface);
+  font-size: var(--md-label-medium);
+  font-weight: 500;
+  letter-spacing: 0.5px;
+}
+
+.markdown blockquote {
+  margin: 8px 0;
+  padding: 4px 16px;
+  border-left: 4px solid var(--md-outline-variant);
+  border-radius: 0 var(--md-radius-sm) var(--md-radius-sm) 0;
+  /* 引用只用左侧色条表达，不铺灰底 */
+  background: transparent;
+  color: var(--md-on-surface-variant);
+}
+
+.markdown hr {
+  margin: 16px 0;
+  border: none;
+  border-top: 1px solid var(--md-outline-variant);
+}
+
+.markdown img {
+  max-width: 100%;
+  border-radius: var(--md-radius-sm);
+}
+
+/* ---- 工具卡展开区的高度上限 ----
+   用户要求「定义一个最大高度，不要过高」：工具卡默认收起，点开后如果 IN/OUT 都很长，
+   一张卡就能占掉大半个面板。这里给内外两层都设上限：
+
+   - `.tool-body`：整张卡的展开区最多 min(40vh, 320px)，超出时在卡片内部滚动；
+   - `.io-pre`：单个代码区最多 min(20vh, 160px)（约 8 行），IN 区更矮一档。
+
+   两层的数值是**配合**的：IN 120 + OUT 160 + 标签与内边距 ≈ 300 < 320，
+   正常情况下只会在 `.io-pre` 里滚动，不会出现「滚动套滚动」的难点感。 */
+.tool-body {
+  max-height: min(40vh, 320px);
+  overflow-y: auto;
+  /* 滚到边界时不要把整个面板一起滚（嵌套滚动的常见手感问题） */
+  overscroll-behavior: contain;
+}
+
+.io-pre {
+  max-height: min(20vh, 160px);
+  overscroll-behavior: contain;
+}
+
+.io-in .io-pre {
+  max-height: min(15vh, 120px);
+}
+
+/* ==========================================================================
+   M3 动效（motion）—— 元素进场
+   ==========================================================================
+   M3 的「fade through / 小范围 scale」只用于**元素自身**的进出，
+   绝不作用在流式更新的内容上（`.markdown` / `.io-pre` / 消息行），
+   否则每来一个 delta 就会重播一次动画。
+
+   时长与曲线全部走 token：
+     - 进场：emphasized decelerate（开场快、尾段缓）—— 观感「稳」；
+     - 淡入 + 位移：standard decelerate（只减速，不会先往反方向动）。 */
+
+/* 搜索条：从上方 4px 处淡入（M3 的 small sheet / 工具条进入） */
+.search-bar {
+  animation: md-fade-down var(--md-dur-short4) var(--md-ease-standard-decelerate) both;
+}
+
+/* banner / 上下文压力条：同一条顶部条带的进场语言 */
+.banner,
+.pressure-bar {
+  animation: md-fade-down var(--md-dur-short4) var(--md-ease-standard-decelerate) both;
+}
+
+@keyframes md-fade-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 「跳到最新」FAB：M3 的 FAB 出现是 scale(0.85 → 1) + 淡入。
+   注意 `.jump-bottom` 自身用 `translateX(-50%)` 做水平居中，
+   动画帧里必须把这个位移一起写上，否则动画期间按钮会横向跳一下。 */
+.jump-bottom {
+  animation: md-fab-in var(--md-dur-short4) var(--md-ease-emphasized-decelerate) both;
+}
+
+@keyframes md-fab-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) scale(1);
+  }
+}
+
+/* ---- 长列表渲染隔离 ----
+   时间线一长，每个 `.tl-row` 里都可能挂着工具卡（`box-shadow` 三层）和思考块（整段长文本），
+   滚动时浏览器仍会把屏幕外的块纳入布局与绘制，帧率随消息数线性下降。
+
+   `content-visibility: auto` 让屏幕外的块跳过 layout + paint；
+   `contain-intrinsic-size: auto 56px` 先给一个占位高度，`auto` 关键字会记住元素
+   上次的真实尺寸，所以滚回去时不会跳。
+
+   两条边界：
+     1. **不能加在 `.messages` / `.messages-inner` 上** —— 它们的高度是滚动条的计算依据，
+        跳过布局会让 scrollTop / scrollHeight 语义错乱（滚动跟随依赖这两个值）；
+     2. 这些块内部没有 `position: fixed` 元素（图片 lightbox 挂在 App 层），
+        否则 content-visibility 会把它一起裁掉。 */
+/**
+ * 只给行容器加，**不要**给 `.tool-card` / `.thought` 加。
+ *
+ * `.tl-row` 已经包住了整行内容（工具卡、思考块、文本都在里面），
+ * 跳过一行的渲染就等于跳过了它们 —— 再加到内部元素上没有额外收益。
+ *
+ * 但加在内部元素上**有害**：`contain-intrinsic-size` 给的是估算高度，
+ * 而工具卡的收起态是 40px、展开态可能几百 px —— 估算必然偏差。
+ * 实测（headless 量的）：卡片被跳过渲染时按 56px 算，加上 8px padding 变成 64px，
+ * 而内容只有 40px —— 于是下方多出 32px 空白，看起来就是「工具卡上下留白不一致」。
+ *
+ * `auto` 关键字只记住**上次真实尺寸**；第一次渲染、以及内容高度大变之后，
+ * 都会先用估算值 —— 所以估算只能给在"高度相对稳定"的容器上。
+ */
+.tl-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
+}
+
+/* ---- 统计气泡底部的操作行 ----
+   上下文详情面板（点 footer 的进度条打开）底部放「Compact context」：
+   压缩是动作不是设置，放在用户正看着 context 百分比的地方最顺手。
+   分隔线让它和上面的只读数据分开，避免被当成又一个指标。 */
+.stats-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--md-outline-variant);
+}
+
+.stats-actions .btn-secondary {
+  /* 与面板里的其它文字同阶，但明确是"按钮"：outlined 形态 */
+  padding: 4px 10px;
+  border-radius: var(--md-radius-sm);
+  font-size: var(--md-label-medium);
+  line-height: 16px;
+}
+
+/* ---- 高对比主题：所有卡片用 1px 边框表达边界，阴影 / 状态层全部关闭 ---- */
+
+:is(.vscode-high-contrast, .vscode-high-contrast-light)
+  :is(
+    .tool-card,
+    .user-card,
+    .float-user,
+    .composer,
+    .io-card,
+    .perm-cmd,
+    .perm-msg,
+    .perm-note,
+    .perm-option,
+    .search-bar,
+    .stats-pop,
+    .history-pop,
+    .mention-popup,
+    .dropdown-menu,
+    .session-tree,
+    .flags-panel,
+    .banner,
+    .pressure-bar,
+    .markdown pre,
+    .tool-diff,
+    .pill-toggle,
+    .queue-chip,
+    .image-chip,
+    .tab-chip
+  ) {
+  border: 1px solid var(--md-outline);
+  box-shadow: none;
+}
+
+/* 高对比下运行中工具卡仍需可辨：用左侧实线代替 inset 阴影 */
+:is(.vscode-high-contrast, .vscode-high-contrast-light) .tool-card.tool-running {
+  border-left: 3px solid var(--md-primary-text);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) .tool-card.tool-error {
+  border-left: 3px solid var(--md-error);
+}
+
+/* 高对比下 primary container 被拉平为透明（避免淡色底把文字洗掉），
+   于是「选中」必须改用 VS Code 自己的高对比选中色，否则看不出选了哪一项。 */
+:is(.vscode-high-contrast, .vscode-high-contrast-light)
+  :is(.dropdown-row.selected, .history-row.selected, .perm-option.selected, .tree-current) {
+  background: var(--vscode-list-activeSelectionBackground);
+  color: var(--vscode-list-activeSelectionForeground);
+}
+:is(.vscode-high-contrast, .vscode-high-contrast-light) :is(.pill-toggle.active, .tab-chip.active) {
+  background: var(--vscode-button-background);
+  color: var(--vscode-button-foreground);
+}
+
+/* ---- prefers-reduced-motion：全部关闭动画与过渡 ---- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+
