@@ -190,6 +190,34 @@ watch(
 );
 
 /**
+ * 往前插了一批更早的消息 → **补偿滚动位置**。
+ *
+ * 不做补偿的后果：用户在顶部点「Load earlier」，500 条插到上面，
+ * `scrollHeight` 一下子变大，而 `scrollTop` 不变 —— 视野里瞬间换成另一段内容，
+ * 用户会以为"跳走了"。
+ *
+ * 补偿公式：插入后新增的高度 = 新 scrollHeight - 旧 scrollHeight，
+ * 把它加到 scrollTop 上，视觉上就停在原位。
+ *
+ * 用 `prependSeq` 而不是 watch `messages[0].id` 来判断是否“往前插” ——
+ * 切会话（reset）时第一条 id 也会变，那种情况应该贴底而不是补偿，
+ * 而 reset 会把 prependSeq 归零，两者天然区分。
+ */
+watch(
+  () => state.value.prependSeq,
+  async (seq, prev) => {
+    if (!seq || seq === prev) return;
+    const el = scrollRef.value;
+    if (!el) return;
+    const before = el.scrollHeight;
+    // 等 DOM 完成插入后再量新高度
+    await nextTick();
+    el.scrollTop += el.scrollHeight - before;
+    lastScrollTop = el.scrollTop;
+  },
+);
+
+/**
  * 已展开的思考块（按 messageId 索引）。
  *
  * 为什么放在页面级而不是 MessageRow 内部：**任何一次组件重建都会丢掉局部状态**。
@@ -572,10 +600,96 @@ function onKeyScroll(e: KeyboardEvent): void {
 
 // -------------------------------------------------------------- 消息 / 统计 ----
 
-/** 当前可见消息（默认最近 150 条） */
-const visibleMessages = computed<UIMessage[]>(() =>
-  showAllMessages.value ? state.value.messages : state.value.messages.slice(-150),
+/**
+ * host 那边还有多少条没发过来。
+ *
+ * `totalMessages` 是 host 手里的完整条数，`messages.length` 是已经加载的。
+ * 差值为 0 表示已全部加载 —— 此时顶部按钮换成「Show earlier messages」（本地窗口）。
+ */
+const remainingEarlier = computed(() => Math.max(0, (state.value.totalMessages ?? 0) - state.value.messages.length));
+
+/**
+ * 向 host 要一批更早的消息。
+ *
+ * 只报「我手里最早那条的 id」，区间计算交给 host —— 它才知道完整内容，
+ * 而我们这里只有窗口。用 id 而不是 offset，是因为流式追加/裁剪都会让
+ * 两边的计数漂移，id 查找是幂等的。
+ */
+function loadEarlier(): void {
+  const first = state.value.messages[0];
+  if (!first) return;
+  postSafe({ type: "loadEarlier", before: first.id });
+}
+
+/** 窗口按「回合」计，而不是按消息条数。 */
+const TURNS_WINDOW = 12;
+
+/**
+ * 「只看对话」开关（默认关）。
+ *
+ * 等价于 pi TUI 树选择器里的 `app.tree.filter.noTools`：
+ * 隐藏**只含工具调用**的 assistant 消息，让一屏能看到更多真实对话。
+ *
+ * 为什么需要：一条会话里 assistant 消息大多只带一个 toolCall
+ * （实测 305 条 entry = 25 user + 135 assistant + 144 toolResult），
+ * 按“条数”切窗口时这些工具行会把真正的提问挤出视野 ——
+ * 用户看到的最老内容是两条 `>_ bash`，而不是他问过的第一个问题。
+ */
+const hideToolOnly = ref(false);
+
+/**
+ * 这条消息是否「只是在展示一次工具调用」。
+ *
+ * 判据：assistant 消息，且**所有** block 都是 toolcall。
+ * 只要含正文/思考就保留 —— 那才是用户要读的内容。
+ *
+ * @param m 一条 UI 消息
+ * @returns 是否可以被「只看对话」隐藏
+ */
+function isToolOnly(m: UIMessage): boolean {
+  if (m.role !== "assistant") return false;
+  if (m.blocks.length === 0) return false;
+  return m.blocks.every((b) => b.kind === "toolcall");
+}
+
+/** 应用「只看对话」过滤后的全部消息 */
+const filteredMessages = computed<UIMessage[]>(() =>
+  hideToolOnly.value ? state.value.messages.filter((m) => !isToolOnly(m)) : state.value.messages,
 );
+
+/**
+ * 当前可见消息：最近 `TURNS_WINDOW` 个**回合**。
+ *
+ * 为什么按回合而不按条数：
+ * 一条 assistant 消息可能只含一次工具调用，按条数切的话 150 条窗口
+ * 里绝大部分是工具行，最早的提问/回复被挤出视野（用户实测反馈：
+ * “我能看到的最老对话只有工具调用”）。
+ *
+ * 按回合切能保证窗口内每一轮都是完整的：提问 + 回复 + 它的工具调用。
+ */
+const visibleMessages = computed<UIMessage[]>(() => {
+  const msgs = filteredMessages.value;
+  if (showAllMessages.value) return msgs;
+  let seen = 0;
+  let i = msgs.length;
+  while (i > 0 && seen < TURNS_WINDOW) {
+    i--;
+    if (msgs[i].role === "user") seen++;
+  }
+  return msgs.slice(i);
+});
+
+/**
+ * 本地窗口之外还藏着多少个回合。
+ *
+ * 只用于按钮文案 —— 用户需要知道“点一下能看到多少”，
+ * 而不是一个笼统的 “Show earlier”。
+ */
+const hiddenTurns = computed(() => {
+  if (showAllMessages.value) return 0;
+  const count = (list: UIMessage[]) => list.reduce((n, m) => n + (m.role === "user" ? 1 : 0), 0);
+  return Math.max(0, count(filteredMessages.value) - count(visibleMessages.value));
+});
 
 /** 分轮次 */
 const turns = computed(() => groupTurns(visibleMessages.value));
@@ -697,14 +811,79 @@ function cancelRename(): void {
   renaming.value = false;
 }
 
-/** banner：连接异常 / 启动中 */
+/**
+ * banner：连接异常 / 启动中 / 认证问题
+ *
+ * 优先级不能乱：
+ *   1. 连接层（missing/error/stopped/starting）—— 进程都没起来时，谈认证没意义；
+ *   2. 认证层（authStatus）—— 进程活着但发不出请求；
+ *   3. 什么都不显示。
+ *
+ * 认证这块**只提示，不做登录**。
+ * 早期版本试过在插件里发起登录（QuickPick 选方式/provider + 终端跑
+ * `pi auth login`），结论是：pi 的登录需要真实 TTY 和多轮交互（选方式 →
+ * 选 provider → 浏览器 / 粘贴 key），我们复刻出来的引导比用户自己去终端
+ * 跑 `pi` 再 `/login` 还绕，而且顺序、provider 过滤都只能靠猜。
+ * 所以这里只写清楚「发生了什么」＋「该去做什么」，不提供按钮。
+ *
+ * `auth.status === "unknown"` 永远不显示：那是探测本身失败
+ * （pi 不在、超时、输出不是 JSON），用户没做错任何事，不该被敲一记。
+ */
 const banner = computed(() => {
   const s = state.value;
   if (s.conn === "missing" || s.conn === "error" || s.conn === "stopped") {
-    return { text: s.detail ?? `Pi is ${s.conn}.`, action: s.conn === "missing" ? "Open Folder…" : "Restart" };
+    /**
+     * `missing` = 找不到 pi 可执行文件（没装，或 `radian.piPath` 指错）。
+     *
+     * 这里的按钮以前是 “Open Folder…” —— 那是“没打开工作区”时代的遗留，
+     * pi 找不到跟文件夹毫无关系，点它只会弹个文件夹选择框。现在改成打开
+     * `radian.piPath` 的设置页，那才是能真正解决问题的入口。
+     */
+    const missing = s.conn === "missing";
+    return {
+      text: s.detail ?? `Pi is ${s.conn}.`,
+      action: missing ? "Open settings" : "Restart",
+      actionKind: (missing ? "settings" : "restart") as "settings" | "restart",
+      kind: "conn" as const,
+    };
   }
-  if (s.conn === "starting") return { text: "Starting pi…", action: undefined };
-  return undefined;
+  if (s.conn === "starting") return { text: "Starting pi…", action: undefined, actionKind: undefined, kind: "conn" as const };
+
+  const auth = s.auth;
+  if (!auth || (auth.status !== "not_ready" && auth.status !== "invalid")) return undefined;
+
+  const hasModels = (s.models?.models.length ?? 0) > 0;
+
+  // provider 认不出来：pi 不知道该拿谁的凭证。这种情况下让它去登录是徒劳的，
+  // 该做的是在 pi 里重新选一个模型（选中后 provider 就确定了）。
+  //
+  // ⚠️ 必须单独判字面量 "unknown"：实测这种情况下 pi 的 check 返回的 reason 是
+  // `credentials_not_configured`（不是 provider_not_found），只靠 reason 会漏判。
+  const unknownProvider =
+    !auth.provider ||
+    auth.provider === "unknown" ||
+    auth.reason === "provider_unknown" ||
+    auth.reason === "provider_not_found";
+
+  if (unknownProvider) {
+    return {
+      text: hasModels
+        ? "Pi can't tell which provider this model uses. Run `pi` in a terminal, use /model to pick one, then reload this window."
+        : "No provider configured. Run `pi` in a terminal and use /login, then reload this window.",
+      action: undefined,
+      kind: "auth" as const,
+    };
+  }
+
+  const name = auth.provider;
+  return {
+    text:
+      auth.status === "invalid"
+        ? `${name} credentials are no longer valid. Run \`pi\` in a terminal and use /login, then reload this window.`
+        : `${name} has no credentials yet. Run \`pi\` in a terminal and use /login, then reload this window.`,
+    action: undefined,
+    kind: "auth" as const,
+  };
 });
 
 /** 上下文压力条是否显示（用户关掉当前百分比后不再显示） */
@@ -887,6 +1066,17 @@ watch(
         <Icon name="folderOpen" />
       </button>
 
+      <button
+        class="icon-btn"
+        :class="{ 'icon-btn-active': hideToolOnly }"
+        :title="hideToolOnly ? 'Showing conversation only — click to show tool calls' : 'Show conversation only (hide tool-call cards)'"
+        :aria-label="hideToolOnly ? 'Show tool calls' : 'Show conversation only'"
+        :aria-pressed="hideToolOnly"
+        @click="hideToolOnly = !hideToolOnly"
+      >
+        <Icon name="filter" />
+      </button>
+
       <button class="icon-btn" title="Session flags (compaction / retry / steering)" aria-label="Session flags (compaction / retry / steering)" @click="togglePanel('flags')">
         <Icon name="settings" />
       </button>
@@ -902,11 +1092,29 @@ watch(
       </button>
     </header>
 
-    <div v-if="banner" class="banner" :class="state.conn === 'error' ? 'banner-error' : ''">
-      <span>{{ banner.text }}</span>
+    <div
+      v-if="banner"
+      class="banner"
+      :class="state.conn === 'error' ? 'banner-error' : banner.kind === 'auth' ? 'banner-warn' : ''"
+    >
+      <span class="banner-text">{{ banner.text }}</span>
+      <!--
+        认证 banner **没有按钮**。
+        早期版本在这里放过 Sign in / Recheck：前者要复刻 pi 的登录流程（选方式 →
+        选 provider → 浏览器/粘贴 key，需要真实 TTY），后者本意是“登录完回来看结果”，
+        但两种都没有用户预期的好用。现在只把话讲清楚，具体动作交给终端里的 `pi`。
+      -->
       <button
         v-if="banner.action"
-        @click="postSafe(banner.action === 'Open Folder…' ? { type: 'openFolder' } : { type: 'restart' })"
+        @click="
+          postSafe(
+            banner.actionKind === 'settings'
+              ? { type: 'openSettings', query: 'radian.piPath' }
+              : banner.actionKind === 'restart'
+                ? { type: 'restart' }
+                : { type: 'openFolder' },
+          )
+        "
       >
         {{ banner.action }}
       </button>
@@ -1003,6 +1211,8 @@ watch(
       v-if="panel === 'tree'"
       :nodes="state.tree?.nodes ?? []"
       :busy-id="state.sessionOp?.entryId"
+      :skipped="state.tree?.skipped"
+      :leaf-id="state.tree?.leafId"
       @close="panel = null"
     />
 
@@ -1011,12 +1221,42 @@ watch(
       <div ref="scrollRef" class="messages" @scroll="onScroll">
         <div ref="contentRef" class="messages-inner">
           <div v-if="state.messages.length === 0 && state.conn === 'idle'" class="empty">
-            Send a prompt to start. Pi runs in your workspace folder.
+            <!--
+              空窗口（没打开文件夹）时不能再说 “your workspace folder” ——
+              pi 实际跑在 `radian.lastCwd` 里，可能是很久以前的某个项目。
+              把真实路径写出来，用户才知道发出去的 prompt 会动到哪个目录。
+            -->
+            <template v-if="state.hasWorkspace === false">
+              No folder open. Pi is running in
+              <code class="empty-cwd">{{ state.cwd ?? '(unknown folder)' }}</code
+              >.
+            </template>
+            <template v-else> Send a prompt to start. Pi runs in your workspace folder. </template>
           </div>
 
-          <button v-if="!showAllMessages && state.messages.length > 150" class="btn-secondary" @click="showAllMessages = true">
-            Show {{ state.messages.length - 150 }} earlier messages
+          <!--
+            顶部两个按钮是**两层不同的“往前看”**：
+              1. Load earlier —— host 手里还有更早的消息，点击去要一批（`loadEarlier`）；
+              2. Show earlier —— 已经全部加载了，只是本地窗口限制在 150 条，展开即可。
+
+            早期只有第二种，而 host 那时会把超过 500 条的历史**直接丢掉** ——
+            按钮点得动，但永远翻不到最早的对话（用户实测反馈）。
+          -->
+          <button
+            v-if="remainingEarlier > 0"
+            class="btn-secondary"
+            @click="loadEarlier()"
+          >
+            Load earlier messages ({{ remainingEarlier }} more)
           </button>
+          <button v-else-if="hiddenTurns > 0" class="btn-secondary" @click="showAllMessages = true">
+            Show {{ hiddenTurns }} earlier {{ hiddenTurns === 1 ? "turn" : "turns" }}
+          </button>
+          <!-- 真的被丢掉了（超过 host 内存上限）：必须说清楚，不能再让人白点 -->
+          <div v-if="state.truncatedMessages" class="truncated-note">
+            {{ state.truncatedMessages.toLocaleString() }} older messages were discarded — this session is unusually
+            large.
+          </div>
 
           <!--
             key 只用 turn 起始消息的 id，**不要拼索引**。
@@ -1124,6 +1364,26 @@ watch(
     <PermissionCard v-if="permHead" :request="permHead" />
 
     <QueueBar :queue="state.queue" />
+
+    <!--
+      空窗口警告条。
+
+      为什么要有它（空态文案只能在没有消息时提示，而风险发生在“发 prompt 的那一刻”）：
+      空窗口下 Radian 靠 `radian.lastCwd` 兜底建会话，pi 会在那个旧目录里读写文件。
+      用户很可能只是“点开看看界面”，结果一发送就改了无关项目 —— 所以这条提示
+      必须常驻在输入框旁边，而不是只在第一条消息之前显示。
+
+      `hasWorkspace === false` 才显示：有工作区时目录是确定的、用户自己选的，
+      常驻一条“正在用你的文件夹”只会是噪音。
+    -->
+    <div v-if="state.hasWorkspace === false" class="no-workspace">
+      <span class="no-workspace-text">
+        No folder open — pi runs in <code class="no-workspace-cwd">{{ state.cwd ?? '(unknown)' }}</code>
+      </span>
+      <button class="no-workspace-btn" type="button" @click="postSafe({ type: 'openFolder' })">
+        Open Folder
+      </button>
+    </div>
 
     <!-- ===================== 输入框 ===================== -->
     <InputBox

@@ -979,8 +979,17 @@ export class ChatViewProvider {
       detail: c?.detail ?? (w.cwd ? undefined : "Open a workspace folder to use Radian."),
       model: c?.model,
       sessionName: c?.sessionName,
+      // 这个会话的实际工作目录（就是建 tab 时传给 controller 的那个值）。
+      // 空窗口时它来自 `radian.lastCwd`，用户看不到具体路径就不知道 pi 会改哪个项目。
+      cwd: w.cwd,
+      // 用 workspaceFolders 而不是 folders 消息：和 cwd 同源，一起下发不会有时序问题
+      hasWorkspace: (vscode.workspace.workspaceFolders?.length ?? 0) > 0,
     });
     if (c) {
+      // 认证状态必须重放：`checkAuth()` 在 start() 里是 void 调的，
+      // 探测结果往往比 webview 的 ready 早到 —— 那时 post 出去没人接，
+      // 于是“重启 VS Code 后第一次打开插件”永远看不到提示（用户实际反馈）。
+      if (c.authStatus) this.postTo(id, { type: "authStatus", ...c.authStatus });
       this.postTo(id, { type: "reset", messages: c.messages });
       this.postTo(id, { type: "toolsSync", tools: [...c.tools.values()] });
       this.postTo(id, { type: "queue", ...c.queue });
@@ -1170,6 +1179,11 @@ export class ChatViewProvider {
       case "requestTree":
         await w.controller?.tree();
         break;
+      case "loadEarlier":
+        // 前端只报“我手里最早的是哪条”，算区间的事交给 host —— 它才知道
+        // `this.messages` 的完整内容（前端只有窗口）。
+        w.controller?.loadEarlier(m.before);
+        break;
       case "forkAt": {
         const text = m.edit ? await w.controller?.editResend(m.entryId) : await w.controller?.forkAt(m.entryId);
         /**
@@ -1188,14 +1202,11 @@ export class ChatViewProvider {
         break;
       }
       case "rewindTo": {
-        const text = await w.controller?.rewindTo(m.entryId, m.endId);
-        if (text !== undefined) {
-          this.postTo(id, {
-            type: "system",
-            kind: "info",
-            text: "Moved back to that point. The messages after it are still in the tree (🌳) if you need them.",
-          });
-        }
+        // `summarize` 由树面板的勾选框决定（默认 false）：true 时 pi 会给被离开的
+        // 分支生成摘要并挂到新分支上，代价是多一次 LLM 调用。
+        const text = await w.controller?.rewindTo(m.entryId, m.endId, m.summarize);
+        // 说明文案统一由 controller 发（它会区分“带摘要 / 不带摘要 / 失败”），
+        // 这里只发回执清 spinner —— 否则界面上会出现两条重复提示。
         this.postTo(id, { type: "forkResult", entryId: m.entryId, kind: "rewind", ok: text !== undefined });
         break;
       }
@@ -1348,6 +1359,11 @@ export class ChatViewProvider {
         } catch (err) {
           this.postTo(id, { type: "system", kind: "error", text: `Undo failed: ${String(err)}` });
         }
+        break;
+      }
+      case "openSettings": {
+        // 打开设置页并定位到具体项（VS Code 的 openSettings 支持 query 精确跳转）
+        void vscode.commands.executeCommand("workbench.action.openSettings", m.query);
         break;
       }
       case "openFolder": {

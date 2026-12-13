@@ -77,6 +77,24 @@ export interface State {
   /** 与 pi 的连接状态 */
   conn: ConnState;
   /**
+   * host 手里这份会话的**完整**消息条数（`reset.total`）。
+   *
+   * 前端只拿窗口（`MESSAGE_WINDOW` 一批），靠这个值决定顶部按钮显示
+   * 「Load earlier (N more)」还是「Show earlier messages」（本地窗口）。
+   * `undefined` / 相等时表示已经加载到底了。
+   */
+  totalMessages?: number;
+  /**
+   * 真的被丢掉的条数（超过 host 内存上限时才有）。
+   * 非零时界面要明确告知，否则又变成「以为能翻到最早但翻不到」。
+   */
+  truncatedMessages?: number;
+  /**
+   * 往前插过多少次消息。视图层 watch 它来做**滚动位置补偿** ——
+   * 往前插入会让 `scrollHeight` 变大，不补偿的话用户会被瞬间甩到别处。
+   */
+  prependSeq?: number;
+  /**
    * 会话切换/重载计数器。
    *
    * `reset` 每次都 +1，视图层据此判断“现在是一份全新的会话内容” → 直接贴到底部，
@@ -87,6 +105,20 @@ export interface State {
   detail?: string;
   model?: string;
   sessionName?: string;
+  /**
+   * 这个会话真正跑 pi 的目录（来自 init 的 `cwd`）。
+   *
+   * 取值就是 `controller.cwd`：有工作区时是第一个文件夹，没有工作区时是
+   * `radian.lastCwd` 兜底。视图侧只把它当“事实”展示，不参与任何路径拼接。
+   */
+  cwd?: string;
+  /**
+   * 当前窗口是否打开了工作区文件夹（来自 init 的 `hasWorkspace`）。
+   *
+   * `false` 时要提示用户 pi 跑在哪个旧目录 —— 否则用户发一条 prompt，
+   * 改的是上次那个项目的文件，而他以为在空窗口里只是“试试”。
+   */
+  hasWorkspace?: boolean;
   config: WebviewConfig;
   messages: UIMessage[];
   /** 工具调用状态，按 toolCallId 索引（toolStart/toolUpdate/toolEnd/toolsSync） */
@@ -107,8 +139,16 @@ export interface State {
   changedFiles: string[];
   mentions?: { query: string; files: string[] };
   prefill?: { text: string; seq: number };
-  tree?: { nodes: SessionTreeNode[]; leafId?: string };
+  /** 会话树；`skipped` = 会话文件里解析失败被跳过的行数（>0 时界面要提一句） */
+  tree?: { nodes: SessionTreeNode[]; leafId?: string; skipped?: number };
   models?: { models: { id: string; name: string; provider: string }[]; currentId?: string };
+  /**
+   * provider 认证状态（来自 `pi auth check`）。
+   *
+   * `undefined` = 还没探测过（刚启动）；`status: "unknown"` = 探测失败（静默，不展示）。
+   * 两者在视图层上的处理一样（不显示 banner），但区分开方便调试时看出是“没探”而不是“探失败”。
+   */
+  auth?: { status: "ready" | "not_ready" | "invalid" | "unknown"; provider?: string; reason?: string; authType?: string };
   thinking?: { levels: string[]; current?: string };
   flags?: { autoCompaction: boolean; autoRetry: boolean; steeringMode: string };
   commands?: { name: string; description?: string; source?: string }[];
@@ -227,14 +267,40 @@ export function reducer(state: State, msg: Action): State {
     case "dismissConfirm":
       return { ...state, confirms: state.confirms.filter((c) => c.id !== msg.id) };
     case "init":
-      return { ...state, conn: msg.state, detail: msg.detail, model: msg.model, sessionName: msg.sessionName, config: msg.config };
+      return {
+        ...state,
+        conn: msg.state,
+        detail: msg.detail,
+        model: msg.model,
+        sessionName: msg.sessionName,
+        config: msg.config,
+        // cwd / hasWorkspace 只随 init 下发：它们是会话级的不变事实，
+        // status 行（"state" 消息）反复刷新时不该被覆盖成 undefined。
+        cwd: msg.cwd,
+        hasWorkspace: msg.hasWorkspace,
+      };
     case "state":
       return { ...state, conn: msg.state, detail: msg.detail, model: msg.model ?? state.model, sessionName: msg.sessionName };
     case "config":
       return { ...state, config: msg.config };
     case "reset":
       // resetSeq 是给视图层看的：切会话/重载后要直接贴到底部
-      return { ...state, messages: msg.messages, resetSeq: state.resetSeq + 1 };
+      return {
+        ...state,
+        messages: msg.messages,
+        resetSeq: state.resetSeq + 1,
+        totalMessages: msg.total ?? msg.messages.length,
+        truncatedMessages: msg.truncated,
+        // prependSeq 重置：新会话不该继承上一个会话的“往前插过”状态
+        prependSeq: 0,
+      };
+    case "prependMessages":
+      // 往前拼接；prependSeq 递增，视图层据此补偿 scrollTop 而不是贴底
+      return {
+        ...state,
+        messages: [...msg.messages, ...state.messages],
+        prependSeq: (state.prependSeq ?? 0) + 1,
+      };
     case "toolsSync": {
       const tools: Record<string, ToolState> = {};
       for (const t of msg.tools) tools[t.toolCallId] = t;
@@ -361,9 +427,16 @@ export function reducer(state: State, msg: Action): State {
     case "changedFiles":
       return { ...state, changedFiles: msg.files };
     case "sessionTree":
-      return { ...state, tree: { nodes: msg.nodes, leafId: msg.leafId } };
+      return { ...state, tree: { nodes: msg.nodes, leafId: msg.leafId, skipped: msg.skipped } };
     case "models":
       return { ...state, models: { models: msg.models, currentId: msg.currentId } };
+    case "authStatus":
+      // 整个对象替换：上一次的 reason / authType 不能残留到这一次，
+      // 否则 UI 上会出现“状态变了但原因还是旧的”的错位。
+      return {
+        ...state,
+        auth: { status: msg.status, provider: msg.provider, reason: msg.reason, authType: msg.authType },
+      };
     case "thinkingLevels":
       return { ...state, thinking: { levels: msg.levels, current: msg.current } };
     case "sessionFlags":

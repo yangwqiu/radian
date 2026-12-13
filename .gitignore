@@ -91,6 +91,13 @@ coverage/
 !.env.example
 !.env.sample
 *.pat
+# vsce / ovsx 的 token 文件。踩过一次：`vsx_token`（Open VSX 的 PAT，ovsxap 开头）
+# 和 Windows 上 `> nul` 重定向生成的垃圾文件 `nul` 一起落在仓库根目录，
+# 因为没有被忽略，**被打进了 vsix**（13 files → 15 files）。
+# `nul` 是 Windows 保留设备名，git 甚至没法正常 add 它 —— 一起在这里挡掉。
+vsx_token
+.vsx_token
+nul
 *.pem
 *.key
 *.p12

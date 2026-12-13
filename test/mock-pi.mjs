@@ -4,6 +4,8 @@
  * Writes CRLF-terminated records (client must strip CR) and embeds U+2028/U+2029
  * inside JSON strings (client must NOT split on them).
  */
+import fs from "node:fs";
+
 const scenario = process.argv[2] ?? "normal";
 
 if (process.argv.includes("--version")) {
@@ -24,7 +26,15 @@ const STATE = {
   thinkingLevel: "off",
   isStreaming: false,
   sessionId: "sess-1",
-  sessionFile: "/tmp/sess-1.jsonl",
+  /**
+   * 会话文件路径。
+   *
+   * 默认是 /tmp/sess-1.jsonl（不存在 → 宿主回退到 `get_entries` RPC，
+   * 这是绝大部分用例想要的）。测试「树里的 current 落在哪」时，
+   * 用 `PI_MOCK_SESSION_FILE` 指到一个真实的临时 JSONL 上，
+   * 这样宿主会走「直接读文件」那条路（也就是线上真正用的路径）。
+   */
+  sessionFile: process.env.PI_MOCK_SESSION_FILE ?? "/tmp/sess-1.jsonl",
   messageCount: 0,
 };
 
@@ -101,18 +111,16 @@ function handle(rec) {
     case "new_session":
       reply(rec.id, "new_session", { cancelled: false });
       break;
-    case "get_tree":
-      reply(rec.id, "get_tree", {
-        tree: [
-          {
-            entry: { type: "message", id: "e1", parentId: null, message: { role: "user", content: [{ type: "text", text: "first question" }] } },
-            children: [
-              {
-                entry: { type: "message", id: "e2", parentId: "e1", message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } },
-                children: [],
-              },
-            ],
-          },
+    /**
+     * 宿主现在用 `get_entries`（**扁平数组**，每条自带 parentId）而不是
+     * `get_tree`（嵌套树）—— 后者的嵌套深度等于消息条数，
+     * 几千条时 pi 侧 `JSON.stringify` 会 RangeError（实测 3000 层）。
+     */
+    case "get_entries":
+      reply(rec.id, "get_entries", {
+        entries: [
+          { type: "message", id: "e1", parentId: null, message: { role: "user", content: [{ type: "text", text: "first question" }] } },
+          { type: "message", id: "e2", parentId: "e1", message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } },
         ],
         leafId: "e2",
       });
@@ -160,6 +168,26 @@ function handle(rec) {
       break;
     case "prompt":
       if (String(rec.message ?? "").startsWith("/vscode-nav")) {
+        /**
+         * 复刻 pi 的真实副作用：带 `--summarize` 时，pi 会在**共同祖先**下面
+         * append 一个 `branch_summary` 条目，并把 leaf 指向那个摘要节点。
+         * 这正是「摘要节点会抢走 current」的现场 —— 宿主必须靠 leafPin 顶住。
+         * 只有指定了真实会话文件（PI_MOCK_SESSION_FILE）才写，避免污染其它用例。
+         */
+        if (String(rec.message).includes("--summarize")) {
+          const file = process.env.PI_MOCK_SESSION_FILE;
+          if (file) {
+            fs.appendFileSync(
+              file,
+              JSON.stringify({
+                id: "bs-summary",
+                parentId: "a1",
+                type: "branch_summary",
+                summary: "summary of the branch we left",
+              }) + "\n",
+            );
+          }
+        }
         reply(rec.id, "prompt", { disposition: "handled" });
         break;
       }

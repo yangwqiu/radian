@@ -22,7 +22,7 @@ import {
   extractText,
   queueItemText,
 } from "../rpc/types";
-import { HOST_MESSAGE_CAP, TESTED_PI_RANGE } from "../shared/constants";
+import { MAX_HOST_MESSAGES, MESSAGE_WINDOW, TESTED_PI_RANGE } from "../shared/constants";
 import { BUILTIN_COMMANDS } from "../shared/commands";
 import {
   ConnState,
@@ -36,6 +36,9 @@ import {
 } from "../shared/protocol";
 import type { DiffLike } from "./diff";
 import { proposedContent } from "./review";
+import { checkProviderAuth, cleanPromptError } from "./authCheck";
+import { buildSessionTreeFromEntries, type RawEntry } from "./sessionTree";
+import { readSessionEntries, resolveLeafId, fileTailId, type LeafPin } from "./sessionFile";
 
 export interface ControllerConfig {
   piPath: string;
@@ -152,6 +155,19 @@ export class Controller {
   model?: string;
   sessionName?: string;
   sessionFile?: string;
+  /**
+   * 运行期「当前叶子」的钉住值（navigateTree 之后用）。
+   *
+   * 为什么需要：pi 的 leaf 只活在内存里、**不落盘**，而 navigateTree（树里的
+   * `go here` / edit+resend 都走它）只移动 leaf 指针、**不 append 条目**。
+   * 所以回退之后会话文件末尾仍然是那条被放弃分支的末端 ——
+   * 只看文件的话，树里会把「旧分支的最后一轮」标成 current（用户实测反馈：
+   * go here 到第一轮，再打开树却显示还在最新一轮）。
+   *
+   * 失效规则见 `LeafPin.fileLastEntryId`：只要文件还有新条目写入（用户从回退点
+   * 继续对话），钉住值自动作废，真实 leaf 回到文件末尾。
+   */
+  private leafPin?: LeafPin;
   messages: UIMessage[] = [];
   tools = new Map<string, ToolState>();
   queue: { steering: QueuedMessage[]; followUp: QueuedMessage[] } = { steering: [], followUp: [] };
@@ -181,6 +197,28 @@ export class Controller {
   };
   models: { id: string; name: string; provider: string }[] = [];
   currentModelId?: string;
+  /**
+   * 当前模型的 provider id（不是显示名）。
+   *
+   * 只在探测认证时用：`pi auth check --provider <这个值>`。
+   * 不能用 `currentModelId` 代替 —— 那是模型 id（`deepseek-v4.1-flash-1017`），
+   * 而 check 的 `--provider` 要的是 provider（`qwen-token-plan-individual-cn`）。
+   * 实测把 model id 传给 `--provider` 会得到 `{"status":"invalid","reason":"invalid_state"}`。
+   */
+  modelProvider?: string;
+  /**
+   * 最近一次认证探测的结论（不含临时的 `checking`）。
+   *
+   * `resync()` 会重放它 —— 否则「重启后第一次打开插件」看不到任何提示：
+   * `checkAuth()` 在 `start()` 里是 `void` 调用的，探测结果通常比 webview 的
+   * `ready` 早到，那时的 post 落在还没 ready 的 panel 上就丢了（用户实际反馈）。
+   */
+  authStatus?: {
+    status: "ready" | "not_ready" | "invalid" | "unknown";
+    provider?: string;
+    reason?: string;
+    authType?: string;
+  };
   thinkingLevels: string[] = [];
   thinkingLevel?: string;
   flags = { autoCompaction: true, autoRetry: true, steeringMode: "one-at-a-time" };
@@ -237,6 +275,16 @@ export class Controller {
     try {
       this.setState("starting");
       const config = this.deps.getConfig();
+      /**
+       * 先用配置里记着的会话文件路径预置 `sessionFile`。
+       *
+       * 恢复标签时 `getConfig().sessionPath` 就是上次的会话文件（来自
+       * `workspaceState` 的 OpenTabRecord）。提前赋值的好处：即使 pi 启动失败
+       * 或马上崩掉，会话树仍然能直接从文件读出来 —— 而不用等 `get_state`
+       * 把路径报上来（用户遇到过「pi stdin pipe closed」时树完全打不开）。
+       */
+      if (config.sessionPath) this.sessionFile = config.sessionPath;
+
       const launch = locatePi(config.piPath || undefined);
       if (!launch) {
         this.setState(
@@ -282,6 +330,10 @@ export class Controller {
       await this.rebuildHistory();
       await this.refreshStats();
       await Promise.all([this.refreshModels(), this.refreshThinking(), this.refreshCommands()]);
+      // 认证探测必须在 refreshModels 之后：它要先知道「到底有没有 provider」
+      // 才能决定是直接下结论还是去 spawn `pi auth check`。
+      // 不 await：探测最多要 8s（超时上限），不能把会话启动卡在这里。
+      void this.checkAuth();
       const cfg = this.deps.getConfig();
       if (
         cfg.autoCompaction !== this.flags.autoCompaction ||
@@ -308,6 +360,7 @@ export class Controller {
   private applyState(state: RpcState): void {
     this.model = state.model?.name || state.model?.id;
     this.currentModelId = state.model?.id;
+    this.modelProvider = state.model?.provider;
     this.sessionName = state.sessionName;
     this.sessionFile = state.sessionFile;
     this.deps.onLabel?.(state.sessionName || this.firstUserSnippet() || "Session");
@@ -335,12 +388,104 @@ export class Controller {
     }
   }
 
+  /**
+   * 探测当前 provider 的认证状态，把结果下发给视图层。
+   *
+   * 为什么不能等 prompt 失败才提示：用户写完一段话、按发送、才看到
+   * `No API key found for the selected model` —— 这时候他已经损失了上下文，
+   * 而且那句错误后面还跟着一串带用户名的绝对路径。
+   *
+   * 两个调用点：
+   *   1. 会话启动（`refreshModels` 之后，此时 `models` 已经拿到）；
+   *   2. 用户在 banner 上点 `Recheck`。
+   *
+   * 为什么先看 `models.length === 0`：`get_available_models` 的来源是
+   * `all.filter(m => configuredProviders.has(m.provider))` —— 空数组意味着
+   * 一个 provider 都没配，这时不需要 spawn 进程就能下结论。
+   * 反之非空**不代表**能用：它只看“有没有条目”，不验证凭证是否过期（见 authCheck.ts）。
+   */
+  /**
+   * 探测当前 provider 的认证状态，把结果下发给视图层。
+   *
+   * 为什么不能等 prompt 失败才提示：用户写完一段话、按发送、才看到
+   * `No API key found for the selected model` —— 这时候他已经损失了上下文，
+   * 而且那句错误后面还跟着一串带用户名的绝对路径。
+   *
+   * ⚠️ 这里**只做探测和提示**，不做登录。
+   * 早期版本试过在插件里发起登录（QuickPick 选方式/provider + 终端跑
+   * `pi auth login`），结论是：pi 的登录需要真实 TTY 与多轮交互（选方式 →
+   * 选 provider → 浏览器/粘贴 key），我们复刻出来的引导比“用户自己去终端跑
+   * `pi` 然后 `/login`”还绕，而且顺序、provider 过滤都得靠猜。
+   * 现在只告诉用户发生了什么、该去哪一步做。
+   *
+   * 调用点只有一个：会话启动（`refreshModels` 之后）。
+   */
+  async checkAuth(): Promise<void> {
+    const provider = this.modelProvider;
+    let result: { status: "ready" | "not_ready" | "invalid"; provider?: string; reason?: string; authType?: string };
+
+    if (!provider || provider === "unknown") {
+      // provider 为空或字面量 "unknown"：pi 认不出当前模型属于谁，
+      // 这时连探测目标都没有。用 models 列表区分“零 provider”和“认不出当前模型”。
+      result =
+        this.models.length === 0
+          ? { status: "not_ready", provider, reason: "no_providers" }
+          : { status: "not_ready", provider, reason: "provider_unknown" };
+    } else {
+      const launch = locatePi(this.deps.getConfig().piPath || undefined);
+      if (!launch) return;
+      const probed = await checkProviderAuth(launch, this.deps.cwd, provider);
+      if (probed.status === "unknown") {
+        // 探测失败一律静默：只在输出频道记一行，不动 UI。
+        this.deps.log(`auth check inconclusive for ${provider}
+`);
+        return;
+      }
+      this.deps.log(`auth check: ${provider} -> ${probed.status}${probed.reason ? ` (${probed.reason})` : ""}
+`);
+      result = {
+        status: probed.status as "ready" | "not_ready" | "invalid",
+        provider: probed.provider,
+        reason: probed.reason,
+        authType: probed.authType,
+      };
+    }
+
+    this.postAuth(result);
+  }
+
+  /**
+   * post 认证状态，同时把它记下来供 `resync()` 重放。
+   *
+   * `checking` 不记：它是临时状态，重放出来会让面板一打开就一直转圈。
+   *
+   * @param a 要下发的状态
+   */
+  private postAuth(a: {
+    status: "ready" | "not_ready" | "invalid" | "unknown";
+    provider?: string;
+    reason?: string;
+    authType?: string;
+  }): void {
+    this.authStatus = { status: a.status, provider: a.provider, reason: a.reason, authType: a.authType };
+    this.deps.post({ type: "authStatus", ...a });
+  }
+
+  /** banner 上的 Sign in 能不能直接用某个 provider 拼命令 */
+  get canSignIn(): boolean {
+    return Boolean(this.modelProvider) && this.modelProvider !== "unknown";
+  }
+
   async setModel(provider: string, modelId: string): Promise<void> {
     if (!this.client?.alive) return;
     try {
       const data = (await this.client.request("set_model", { provider, modelId }, 30000)) as { id?: string; name?: string };
       this.currentModelId = data?.id ?? modelId;
       this.model = data?.name ?? modelId;
+      // ⚠️ 必须同步 modelProvider：认证探测要靠它（`pi auth check --provider <值>`）。
+      // 用户从 banner 选完模型后，正是靠这行把 "unknown" 换成真实 provider，
+      // 否则 Recheck 永远不知道该查谁。
+      this.modelProvider = provider;
       this.deps.post({ type: "state", state: this.state, model: this.model, sessionName: this.sessionName });
       this.deps.post({ type: "models", models: this.models, currentId: this.currentModelId });
       await this.refreshThinking();
@@ -557,7 +702,13 @@ export class Controller {
       this.deps.log(`prompt sent: len=${text.length} streaming=${String(this.running)}\n`);
     } catch (err) {
       this.deps.log(`prompt failed: ${String(err)}\n`);
-      this.deps.post({ type: "system", kind: "error", text: `prompt failed: ${err instanceof Error ? err.message : String(err)}` });
+      // 清洗：pi 的原文末尾会跟 `See: C:\Users\<用户名>\...\docs\providers.md`，
+      // 带用户名和内部包版本号，对用户零价值，还会把真正有用的前半句挤走。
+      const raw = err instanceof Error ? err.message : String(err);
+      this.deps.post({ type: "system", kind: "error", text: `prompt failed: ${cleanPromptError(raw)}` });
+      // 发不出去最常见的原因就是没配认证 —— 立刻重探一次，
+      // 让 banner 在错误进进通知的同时变成可操作的入口（Sign in）。
+      void this.checkAuth();
     }
   }
 
@@ -585,6 +736,8 @@ export class Controller {
       this.queue = { steering: [], followUp: [] };
       this.queuedMedia = { steer: [], followUp: [] };
       this.autoNamed = false;
+      // 新会话：旧的钉住叶子属于上一个会话文件，清掉
+      this.leafPin = undefined;
       this.deps.diff.resetRun();
       this.deps.post({ type: "reset", messages: [] });
       this.deps.post({ type: "toolsSync", tools: [] });
@@ -715,6 +868,9 @@ export class Controller {
         return;
       }
       await this.reloadSession();
+      // 换了会话：上一个会话的钉住叶子在这个文件里没有意义（虽然 fileLastEntryId
+      // 校验也能挡住，但直接清掉更直观，日志也不会莫名其妙）
+      this.leafPin = undefined;
     } catch (err) {
       this.deps.post({ type: "system", kind: "error", text: `switch session failed: ${String(err)}` });
     }
@@ -729,6 +885,8 @@ export class Controller {
         this.deps.post({ type: "system", kind: "info", text: "Fork cancelled by a pi extension." });
         return undefined;
       }
+      // fork 会换到一个新会话文件：旧会话的钉住叶子必须清掉
+      this.leafPin = undefined;
       await this.reloadSession();
       this.deps.post({
         type: "system",
@@ -754,10 +912,12 @@ export class Controller {
    * 这是「edit+resend」和「回到这里」**共用**的那一步。
    *
    * @param entryId 目标节点
+   * @param endId   这一回合的最后一个 entry（「回到这里」用它，让回答也保留可见）
+   * @param summarize 是否让 pi 给被离开的分支生成摘要（默认 false）
    * @returns 该节点原始 prompt 的文本（找不到时为 undefined）——
    *          调用方用它回填输入框；纯 rewind 会忽略它
    */
-  async rewindTo(entryId: string, endId?: string): Promise<string | undefined> {
+  async rewindTo(entryId: string, endId?: string, summarize = false): Promise<string | undefined> {
     if (!this.client?.alive) return undefined;
     try {
       const fm = (await this.client.request("get_fork_messages", {}, 30000)) as {
@@ -767,14 +927,63 @@ export class Controller {
       // `endId` 是「这一回合的最后一个 entry」：树里只显示提问，但用户点「回到这里」
       // 时期望看到提问**和它的回答**。不带 endId 就是回到提问之前（edit+resend 用）。
       const target = endId ?? entryId;
+      /**
+       * `--summarize` 是**显式选项**（树面板里的勾选框），不是默认行为：
+       *  - 好处：回退后模型能继承被放弃分支的结论（pi 会把摘要挂到新分支上）；
+       *  - 代价：多一次 LLM 调用 → 超时要放宽（60s → 120s），并且可能因为
+       *    「当前没有可用 model」而失败（pi 会 reject 且**分支保持不变**）。
+       */
+      const message = summarize ? `/vscode-nav ${target} --summarize` : `/vscode-nav ${target}`;
       // 60s：复杂会话里 navigateTree 要重建整条链，慢是正常的 ——
-      // 界面上会有 spinner（见 state.sessionOp），用户不会以为卡死
-      await this.client.request("prompt", { message: `/vscode-nav ${target}` }, 60000);
+      // 界面上会有 spinner（见 state.sessionOp），用户不会以为卡死。
+      // 摘要要跑一次 LLM，给两倍预算。
+      await this.client.request("prompt", { message }, summarize ? 120000 : 60000);
+      /**
+       * 导航成功后必须**马上钉住叶子**：
+       * pi 的 navigateTree 只移动内存里的 leafId、不写会话文件，所以文件末尾
+       * 还是旧分支的末端。不钉住的话，紧接着的 `tree()` 会把旧分支最后一轮
+       * 标成 current（“go here 到第一轮，打开树却显示在最新一轮”）。
+       *
+       * 开摘要时这一点更关键：pi 会把 `branch_summary` 条目 append 到文件末尾，
+       * 并把 leaf 指向它 —— 不钉住的话，current 会直接消失（没有任何节点的 turnEnd
+       * 等于那个摘要 id）。
+       */
+      this.pinLeaf(target);
       await this.reloadSession();
       await this.tree();
+      /**
+       * 必须说一句：这一步是**真的**把会话切回那一刻（pi 的 navigateTree 移动 leaf），
+       * 之后的消息都会接在这里，原来的后半段则变成另一条分支（不删，但会变灰）。
+       *
+       * 用户实测反馈：「我在最新对话，可是父亲节点都是灰色的」——
+       * 实际是他之前点过一次 `go here`，会话真的分叉了；因为没有提示，
+       * 他看到变灰的旁支只会觉得“树算错了”。文案里同时给出“怎么回去”。
+       */
+      this.deps.post({
+        type: "system",
+        kind: "info",
+        text: summarize
+          ? "Rewound to that point and summarized the branch you left — its summary is now part of this " +
+            "branch's context. Messages after it stay in the tree (🌳) as a separate branch; " +
+            "pick 'go here' on any grey node to switch back."
+          : "Rewound to that point. Messages after it stay in the tree (🌳) as a separate branch " +
+            "(greyed out, header shows how long your current branch is) — new messages continue from here; " +
+            "pick 'go here' on any grey node to switch back.",
+      });
       return text;
     } catch (err) {
-      this.deps.post({ type: "system", kind: "error", text: `rewind failed: ${String(err)}` });
+      /**
+       * 失败要分清：pi 的 navigateTree 在「agent 正在跑 / 正在压缩 / 没有可用 model 做摘要」
+       * 时会 reject，并且**分支保持不变**。开了摘要却失败时，先把最可能的原因说给用户听
+       * （否则“rewind failed”看着像是回到了但界面没更新）。
+       */
+      this.deps.post({
+        type: "system",
+        kind: "error",
+        text: summarize
+          ? `rewind + summary failed: ${String(err)} — the branch was not changed. Retry with "summarize the branch I leave" unchecked if this keeps happening.`
+          : `rewind failed: ${String(err)}`,
+      });
       return undefined;
     }
   }
@@ -783,121 +992,144 @@ export class Controller {
    * G2: edit+resend —— rewind 到该节点，并把原始 prompt 交还给界面做 prefill。
    *
    * 只比 `rewindTo` 多做一件事：把文本返回给宿主去发 `prefill`。
+   * 说明文案不再重复 —— `rewindTo` 已经统一发一条（go here / edit+resend 语义相同）。
    */
   async editResend(entryId: string): Promise<string | undefined> {
-    const text = await this.rewindTo(entryId);
-    if (text !== undefined) {
-      this.deps.post({
-        type: "system",
-        kind: "info",
-        text: "Rewound to that prompt. The branch you left is still in the tree (🌳) — pick another node there to go back.",
-      });
-    }
-    return text;
+    return this.rewindTo(entryId);
   }
 
   /**
-   * 算出「这条提问所在的回合，最后一个 entry」的 id。
+   * 钉住「当前叶子」（navigateTree 之后调用）。
    *
-   * 树里只显示 user message，但用户点「回到这里」时期望看到的是**提问 + 回答**，
-   * 而不是只剩一条孤零零的提问。pi 的 entry 是链式的：助手的回复、工具调用
-   * 都是这条提问的后代，下一条 user message 出现就代表进入新回合。
+   * 同时记下**此刻文件最后一条 entry 的 id** 作为失效开关：
+   * 只要文件后来没有新条目写入，这个钉住值就继续有效；
+   * 一旦用户从回退点继续对话（pi append），最后一条变了 → 钉住自动作废。
    *
-   * 所以：沿子节点单链一直往下走，**遇到下一条 user message 就停**。
-   * 分叉时优先走当前分支（`activeChain`），否则取最后一个子节点。
-   *
-   * @param node       这条提问在 get_tree 里的节点
-   * @param activeChain leaf→root 的 id 集合，用来在分叉处选对方向
-   * @returns 该回合最后一个 entry 的 id（没有回复时就是提问自己）
+   * @param leafId pi 现在的 leaf（= 导航目标条目）；空值表示放弃钉住
    */
-  private turnEndOf(
-    node: { entry: Record<string, unknown>; children?: unknown[] },
-    activeChain: Set<string>,
-  ): string {
-    type N = { entry: Record<string, unknown>; children?: N[] };
-    let cur = node as N;
-    let last = String(node.entry.id);
-    for (;;) {
-      const kids = (cur.children ?? []) as N[];
-      if (!kids.length) break;
-      // 分叉：优先当前分支，否则取最后一条（通常是最近尝试的那条）
-      const next = kids.length === 1 ? kids[0] : (kids.find((k) => activeChain.has(String(k.entry.id))) ?? kids[kids.length - 1]);
-      const m = (next.entry.message ?? {}) as { role?: string };
-      // 下一条提问 → 本回合到此结束
-      if (next.entry.type === "message" && m.role === "user") break;
-      if (!next.entry.id) break;
-      last = String(next.entry.id);
-      cur = next;
+  private pinLeaf(leafId: string | undefined): void {
+    const file = this.sessionFile;
+    if (!leafId || !file) {
+      this.leafPin = undefined;
+      return;
     }
-    return last;
+    const tail = fileTailId(file);
+    if (!tail) {
+      // 文件读不到（权限/还没落盘）：不钉住，宁可退回到“文件末尾”的旧行为
+      this.leafPin = undefined;
+      return;
+    }
+    this.leafPin = { leafId, fileLastEntryId: tail };
+    this.deps.log(`tree: pinned leaf ${leafId} (file tail ${tail})\n`);
   }
 
-  /** G2: session tree for the webview (message entries only, depth preserved). */
+  /**
+   * 请求并下发会话树。
+   *
+   * 解析逻辑全部在 `sessionTree.ts`（纯函数，可单测）—— 这里只管 RPC 与错误处理。
+   * 之所以要拆出去：那段遍历以前用递归，链式会话树几千层就把调用栈打爆，
+   * 而外层 catch 只记日志 → 界面上显示「no entries」（用户实测反馈）。
+   */
   async tree(): Promise<void> {
-    if (!this.client?.alive) return;
-    try {
-      const data = (await this.client.request("get_tree", {}, 30000)) as {
-        tree?: { entry: Record<string, unknown>; children?: unknown[] }[];
-        leafId?: string;
-      };
-      // Only actionable / structural nodes: user prompts (fork points) and
-      // branch markers. Assistant replies & tool rows are noise here.
-      const parentOf = new Map<string, string>();
-      const index = (list: { entry: Record<string, unknown>; children?: unknown[] }[]): void => {
-        for (const node of list ?? []) {
-          const entry = node.entry ?? {};
-          for (const child of (node.children ?? []) as { entry: Record<string, unknown> }[]) {
-            if (child.entry?.id) parentOf.set(String(child.entry.id), String(entry.id));
-          }
-          index((node.children ?? []) as { entry: Record<string, unknown>; children?: unknown[] }[]);
-        }
-      };
-      index(data.tree ?? []);
-      const activeChain = new Set<string>();
-      let cur = data.leafId;
-      // N18: cycle guard — a corrupt parent chain must not loop forever.
-      while (cur && !activeChain.has(cur)) {
-        activeChain.add(cur);
-        cur = parentOf.get(cur);
-      }
-      const nodes: SessionTreeNode[] = [];
-      const walk = (list: { entry: Record<string, unknown>; children?: unknown[] }[], depth: number): void => {
-        for (const node of list ?? []) {
-          const entry = node.entry ?? {};
-          const msg = (entry.message ?? {}) as { role?: string; content?: ContentBlock[] };
-          const isUser = entry.type === "message" && msg.role === "user";
-          /**
-           * `branch_summary` / `label` 是 pi 的内部结构节点（统一包装、摘要、标签），
-           * **不显示**：用户要的是「我提过哪些问题、能回到哪一条」，
-           * 一堆 `branch` / `vscode-checkpoint` 既没有信息量，又会把缩进逐层推深
-           * （用户截图反馈：树越往下越歪，最后一个节点缩进到半屏）。
-           *
-           * 也不让它参与 depth 递增 —— 把它们当透明层，子节点保持同一深度。
-           */
-          if (isUser) {
-            const text = (msg.content ?? [])
-              .map((b) => (b.type === "text" ? String((b as { text?: unknown }).text ?? "") : ""))
-              .filter(Boolean)
-              .join(" ");
-            nodes.push({
-              id: String(entry.id),
-              depth,
-              role: "user",
-              text: text.replace(/\s+/g, " ").slice(0, 90),
-              isLeaf: entry.id === data.leafId,
-              forkable: true,
-              active: activeChain.has(String(entry.id)),
-              turnEndId: this.turnEndOf(node, activeChain),
-            });
-          }
-          walk((node.children ?? []) as { entry: Record<string, unknown>; children?: unknown[] }[], isUser ? depth + 1 : depth);
-        }
-      };
-      walk(data.tree ?? [], 0);
-      this.deps.post({ type: "sessionTree", nodes, leafId: data.leafId });
-    } catch (err) {
-      this.deps.log(`tree: ${String(err)}\n`);
+    /**
+     * 数据源优先级：
+     *
+     *   ① **会话文件**（首选）—— pi 崩了/正在重启也能读，还能容忍坏行；
+     *   ② `get_entries` RPC（兜底）—— 文件读不到时（权限、路径未知）走这条；
+     *   ③ 两者都失败 → 明确报错（不再静默显示空树）。
+     */
+    const fromFile = this.treeFromFile();
+    if (fromFile) {
+      this.deps.post({ type: "sessionTree", ...fromFile });
+      return;
     }
+
+    if (!this.client?.alive) {
+      this.reportTreeFailure("pi is not running and the session file could not be read");
+      return;
+    }
+    try {
+      /**
+       * `get_entries` 返回**扁平数组**（每条自带 parentId），不是 `get_tree` 的嵌套树。
+       * 嵌套结构的深度 = 消息条数，V8 的 `JSON.stringify` 是递归实现，
+       * 实测 3000 层就 RangeError —— pi 序列化响应时就崩了。
+       */
+      const data = (await this.client.request("get_entries", {}, 30000)) as {
+        entries?: RawEntry[];
+        leafId?: string | null;
+      };
+      const nodes = buildSessionTreeFromEntries(data.entries ?? [], data.leafId);
+      this.deps.post({ type: "sessionTree", nodes, leafId: data.leafId ?? undefined });
+    } catch (err) {
+      this.reportTreeFailure(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * 从会话文件构建树。
+   *
+   * @returns 成功时返回可直接下发的 payload；文件不可用/解析不出内容时返回 undefined
+   */
+  private treeFromFile(): { nodes: SessionTreeNode[]; leafId?: string; skipped?: number } | undefined {
+    const file = this.sessionFile;
+    if (!file) return undefined;
+    const res = readSessionEntries(file);
+    if (res.entries.length === 0) return undefined;
+    /**
+     * 叶子不能直接 `inferLeafId`（只看文件末尾）：navigateTree 之后文件不会变，
+     * 必须先把「运行期钉住的叶子」考虑进来，否则 current 会停在旧分支。
+     * `resolveLeafId` 同时告诉我们钉住值是否已过期，过期就清掉，不留脏状态。
+     */
+    const resolved = resolveLeafId(res.entries, this.leafPin);
+    if (this.leafPin && !resolved.pinValid) {
+      this.deps.log(`tree: leaf pin ${this.leafPin.leafId} expired (session grew)\n`);
+      this.leafPin = undefined;
+    }
+    const leafId = resolved.leafId;
+    const nodes = buildSessionTreeFromEntries(res.entries as RawEntry[], leafId);
+    if (nodes.length === 0) return undefined;
+    if (res.skipped > 0 || res.truncated) {
+      this.deps.log(`tree: ${file} skipped=${res.skipped} truncated=${String(res.truncated)}
+`);
+    }
+    return { nodes, leafId, skipped: res.skipped > 0 ? res.skipped : undefined };
+  }
+
+  /**
+   * 报告「树打不开」。
+   *
+   * 两类错误要区别对待（用户实测反馈里都出现过）：
+   *   - `pi stdin pipe closed` / `pi process is not running` —— pi 正在重启或已退出，
+   *     这不是用户操作错误，弹红条只会制造噪音；记一行日志即可，
+   *     等下一个 ready 时用户再点开树就行。
+   *   - 其他（文件损坏、path 未知、超时）—— 如实告诉用户。
+   *
+   * @param reason 原始错误信息
+   */
+  private reportTreeFailure(reason: string): void {
+    this.deps.log(`tree: ${reason}
+`);
+    this.deps.post({ type: "sessionTree", nodes: [], leafId: undefined });
+    const transient = /pipe closed|not running|disposed/i.test(reason);
+    if (transient) return;
+    this.deps.post({ type: "system", kind: "error", text: `Couldn't read the session tree: ${reason}` });
+  }
+
+  /**
+   * 往前端补一批更早的消息（用户点「Load earlier」）。
+   *
+   * 用 `before`（前端当前最早那条的 id）定位，**不用 offset**：
+   * 两边的计数很容易漂（流式追加、host 端裁剪都会让它失准），
+   * 而 id 查找是幂等的 —— 找不到就说明真的没有更早的了，直接不发。
+   *
+   * @param beforeId 前端手里最早那条消息的 id
+   */
+  loadEarlier(beforeId: string): void {
+    const idx = this.messages.findIndex((m) => m.id === beforeId);
+    // idx === 0：已经是第一条；-1：这个 id 不在 host 的记录里（可能被裁剪过）
+    if (idx <= 0) return;
+    const start = Math.max(0, idx - MESSAGE_WINDOW);
+    this.deps.post({ type: "prependMessages", messages: this.messages.slice(start, idx) });
   }
 
   /** G4: pi's HTML export; returns the written path (pi may return cwd-relative). */
@@ -1211,8 +1443,18 @@ export class Controller {
         }
         // system / bashExecution / custom / branchSummary / compactionSummary: skipped in M1
       }
-      // L5: cap restored history too; prune tool states orphaned by the cap.
-      const kept = messages.slice(-HOST_MESSAGE_CAP);
+      /**
+       * 保留**全部**历史（只受 `MAX_HOST_MESSAGES` 这道最终保险约束）。
+       *
+       * 以前这里是 `messages.slice(-HOST_MESSAGE_CAP)` —— 超出的直接丢弃，
+       * 于是「Show earlier messages」永远翻不到最早的对话（用户实测反馈）：
+       * 前端按钮点得动，但 host 手里已经没有那些消息了。
+       *
+       * 现在按窗口下发（`MESSAGE_WINDOW`），用户点「Load earlier」时
+       * 用 `loadEarlier()` 再往前补一批，直到取完。
+       */
+      const overflow = Math.max(0, messages.length - MAX_HOST_MESSAGES);
+      const kept = overflow > 0 ? messages.slice(-MAX_HOST_MESSAGES) : messages;
       const keptToolIds = new Set(
         kept.flatMap((m) => m.blocks.filter((b) => b.kind === "toolcall").map((b) => (b as { toolCallId: string }).toolCallId)),
       );
@@ -1226,7 +1468,13 @@ export class Controller {
       // base64 图片可能上百 KB。超过总预算的图片去掉 data（只留 mimeType），
       // 界面仍显示文件名 chip，只是不能再点开预览 —— 换来 resync 不卡顿。
       this.trimImageBudget(kept);
-      this.deps.post({ type: "reset", messages: kept });
+      // 只发最后一批；total/truncated 让前端知道“上面还有多少、是否真丢了”
+      this.deps.post({
+        type: "reset",
+        messages: kept.slice(-MESSAGE_WINDOW),
+        total: kept.length,
+        truncated: overflow > 0 ? overflow : undefined,
+      });
       this.deps.post({ type: "toolsSync", tools: [...tools.values()] });
     } catch (err) {
       this.deps.log(`history rebuild: ${String(err)}\n`);
@@ -1372,10 +1620,15 @@ export class Controller {
     }
   }
 
-  /** L5: bound host-side transcript memory; prune orphaned tool states. */
+  /**
+   * 追加一条消息，并在超过最终保险上限时丢掉最旧的。
+   *
+   * 上限是 `MAX_HOST_MESSAGES`（50000），不是 `MESSAGE_WINDOW`（500）——
+   * 后者只管“一次传多少”。把两者混用会重演「最早历史永久丢失」的老 bug。
+   */
   private pushMessage(ui: UIMessage): void {
     this.messages.push(ui);
-    while (this.messages.length > HOST_MESSAGE_CAP) {
+    while (this.messages.length > MAX_HOST_MESSAGES) {
       const removed = this.messages.shift();
       for (const b of removed?.blocks ?? []) {
         if (b.kind === "toolcall") this.tools.delete(b.toolCallId);

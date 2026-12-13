@@ -855,6 +855,145 @@ test("vue: session tree stays readable with long histories", async () => {
   assert.ok(posted.some((m) => m.type === "forkAt"), "fork still posts");
 });
 
+test("vue: session tree marks the rewound turn as current and keeps it on screen", async () => {
+  // 用户实测 bug：「go here 到第一轮，再打开 session tree，显示我在最新一轮，
+  // 有时候还不把第一轮会话显示到最新」。
+  //
+  // 视图层两个必须的行为：
+  //  1. current 用宿主的 **isLeaf**（= turnEndId === leafId）判，
+  //     不能用「最后一个 active 节点」—— 分叉后旧分支节点可能排在后面；
+  //  2. 默认只渲染最近 60 条，但**当前节点必须在可见窗口里**，
+  //     否则回退到很靠前的轮次时，那一行被折在「Show N earlier entries」后面，
+  //     看起来就像没回退。
+  const { send, dom, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: { autoAttachContext: true }, state: "idle", model: "M" });
+
+  // 120 条线性历史，当前叶子在第 5 轮（= 用户"go here"到的位置）
+  const nodes = Array.from({ length: 120 }, (_, i) => ({
+    id: `n${i}`,
+    depth: i,
+    role: "user",
+    text: `prompt ${i}`,
+    isLeaf: i === 5,
+    forkable: true,
+    // DFS 顺序下旧分支排在后面：最后一条 active 是 n119 —— 正是错误判据的结果
+    active: i >= 5,
+    turnEndId: `e${i}`,
+  }));
+  send({ type: "sessionTree", nodes, leafId: "e5" });
+
+  const btn = [...doc().querySelectorAll("[title]")].find((e) => e.getAttribute("title") === "Session tree / fork / export");
+  btn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  await tick();
+
+  // current 徽标落在第 5 轮那一行
+  const currentRow = doc().querySelector(".tree-current");
+  assert.ok(currentRow, "要有 current 行");
+  assert.match(currentRow.querySelector(".tree-text")?.textContent ?? "", /prompt 5/, "current 是回退到的那一轮");
+  assert.equal(doc().querySelectorAll(".tree-badge").length, 1, "全局只有一个 current 徽标");
+
+  // 当前行必须在可见窗口里（没被折叠）
+  const texts = [...doc().querySelectorAll(".tree-text")].map((e) => e.textContent);
+  assert.ok(texts.includes("prompt 5"), "当前节点不能被折进 Show earlier entries");
+  assert.equal(doc().querySelectorAll(".tree-row").length, 60, "仍然是 60 条窗口");
+
+  // 后面的历史被折叠 → 提供一个明确的出口
+  assert.match(doc().querySelector(".btn-secondary")?.textContent ?? "", /Show 60 later entries/);
+});
+
+test("vue: session tree separates branches so a side branch never looks like a parent", async () => {
+  // 用户实测反馈：「我在最新对话，可是父亲节点都是灰色的」「最新对话层次结构也不对」。
+  //
+  // 真相：他之前点过 `go here`，pi 真的把会话切回那一刻 —— 之后的消息是新分支，
+  // 旧分支完整留在树里但不算 active（灰）。而树的缩进封顶 200px，
+  // 于是「旁支 depth 69」紧贴着「当前分支 depth 1」，看起来就像父子关系。
+  //
+  // 视图层要做的：跨分支处插一条分隔 + header 标出当前分支有多长。
+  const { send, dom, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: { autoAttachContext: true }, state: "idle", model: "M" });
+
+  const side = Array.from({ length: 70 }, (_, i) => ({
+    id: `o${i}`,
+    depth: i,
+    role: "user",
+    text: `old ${i}`,
+    isLeaf: false,
+    forkable: true,
+    active: false, // 旁支 = 不是当前分支
+  }));
+  const current = [
+    { id: "n0", depth: 1, role: "user", text: "current 1", isLeaf: false, forkable: true, active: true, turnEndId: "e0" },
+    { id: "n1", depth: 2, role: "user", text: "current 2", isLeaf: true, forkable: true, active: true, turnEndId: "e1" },
+  ];
+  send({ type: "sessionTree", nodes: [...side, ...current], leafId: "e1" });
+
+  const btn = [...doc().querySelectorAll("[title]")].find((e) => e.getAttribute("title") === "Session tree / fork / export");
+  btn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  await tick();
+
+  // header 告诉你“当前分支只有 2 条”
+  assert.match(doc().querySelector(".tree-branch-count")?.textContent ?? "", /branch 2/, "header 要标出当前分支长度");
+
+  // 跨分支处有分隔，并指明下面是当前分支
+  const sep = doc().querySelector(".tree-branch-sep");
+  assert.ok(sep, "旁支和当前分支之间必须有分隔");
+  assert.match(sep.textContent ?? "", /your current branch/, "分隔要说明下面是哪条分支");
+
+  // 旁支仍然渲染（可点 go here 切回去），只是灰
+  assert.ok([...doc().querySelectorAll(".tree-row")].some((r) => r.className.includes("tree-offbranch")));
+  // current 仍然是当前分支的叶子
+  assert.match(doc().querySelector(".tree-current .tree-text")?.textContent ?? "", /current 2/);
+});
+
+test("vue: 'summarize the branch I leave' is opt-in and travels with go here", async () => {
+  // pi 原生 `/tree` 是「offers to summarize」（问用户），不是默认总结。
+  // 这里做成显式勾选：默认关 = 和以前完全一样；勾上才带 summarize。
+  const { send, dom, doc, posted } = mountVue();
+  await tick();
+  send({ type: "init", config: { autoAttachContext: true }, state: "idle", model: "M" });
+  send({
+    type: "sessionTree",
+    nodes: [
+      { id: "n0", depth: 0, role: "user", text: "first", isLeaf: false, forkable: true, active: true, turnEndId: "e0" },
+      { id: "n1", depth: 1, role: "user", text: "second", isLeaf: true, forkable: true, active: true, turnEndId: "e1" },
+    ],
+    leafId: "e1",
+  });
+
+  const btn = [...doc().querySelectorAll("[title]")].find((e) => e.getAttribute("title") === "Session tree / fork / export");
+  btn.dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  await tick();
+
+  const box = doc().querySelector(".tree-opt input");
+  assert.ok(box, "面板里要有一个显式开关");
+  assert.equal(box.checked, false, "默认关（不花 LLM 调用）");
+
+  // 默认：go here 带 summarize: false
+  const goHere = () =>
+    [...doc().querySelectorAll(".tree-row")]
+      .find((r) => !r.className.includes("tree-current"))
+      .querySelector(".tree-btn:last-of-type");
+  goHere().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  await tick();
+  const first = posted.filter((m) => m.type === "rewindTo").pop();
+  assert.equal(first.summarize, false, "默认不带摘要");
+  assert.equal(first.endId, "e0", "仍然带 turnEndId");
+
+  // 勾选后：带 summarize: true
+  box.checked = true;
+  box.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+  await tick();
+  // 上一行还在 spinner 状态（sessionOp 未清），先回一条 forkResult 把它解除
+  send({ type: "forkResult", entryId: "n0", kind: "rewind", ok: true });
+  await tick();
+  goHere().dispatchEvent(new dom.window.MouseEvent("click", { bubbles: true }));
+  await tick();
+  const second = posted.filter((m) => m.type === "rewindTo").pop();
+  assert.equal(second.summarize, true, "勾选后回退要带上摘要开关");
+});
+
 test("vue: slash menu groups built-in commands apart from extension/skill ones", async () => {
   // 内置命令（宿主执行）与扩展/技能（交给 pi）来源不同，菜单里必须分组显示
   const { send, dom, doc } = mountVue();
@@ -2866,14 +3005,20 @@ test("session tree: a 'go here' action rewinds without touching the input", () =
   const src = fs.readFileSync(path.join(root, "src", "webview-vue", "components", "SessionTree.vue"), "utf8");
   assert.match(src, /act\('rewind'/, "应有 go here 按钮");
   assert.match(src, /type: "rewindTo"/, "go here 应发 rewindTo");
-  // 当前节点不需要「回到这里」，否则按钮永远在
-  assert.match(src, /v-if="n\.id !== currentId"/, "当前节点不应显示 go here");
+  // 当前节点不需要「回到这里」，否则按钮永远在（模板里节点变量是 row.node）
+  assert.match(src, /v-if="row\.node\.id !== currentId"/, "当前节点不应显示 go here");
 
   const controller = fs.readFileSync(path.join(root, "src", "host", "controller.ts"), "utf8");
-  assert.match(controller, /async rewindTo\(entryId: string, endId\?: string\)/, "宿主要有 rewindTo(entryId, endId)");
+  // 签名随 summarize 开关扩了一个可选参数；默认必须是 false（不花 LLM 调用）
+  assert.match(
+    controller,
+    /async rewindTo\(entryId: string, endId\?: string, summarize = false\)/,
+    "宿主要有 rewindTo(entryId, endId, summarize = false)",
+  );
   // editResend 复用 rewindTo，避免两套 rewind 逻辑漂移
   const editResend = controller.slice(controller.indexOf("async editResend("));
-  assert.match(editResend.slice(0, 400), /await this\.rewindTo\(entryId\)/, "editResend 应复用 rewindTo");
+  // 允许直接 `return this.rewindTo(entryId)`（统一提示文案由 rewindTo 负责）
+  assert.match(editResend.slice(0, 400), /this\.rewindTo\(entryId\)/, "editResend 应复用 rewindTo");
 });
 
 test("css: the tree spinner only animates transform", () => {
@@ -2892,31 +3037,39 @@ test("css: the tree spinner only animates transform", () => {
   assert.ok(!/width|height|top:|left:/.test(kf), "旋转关键帧不应改尺寸或位置");
 });
 
-test("session tree: rewind does not create a checkpoint entry", () => {
+test("session tree: rewind does not create a checkpoint entry (summarize is opt-in)", () => {
   // 用户反馈：「点 go here 它新建了一个分支，节点还不是我点的那一个」。
   //
-  // 根因是 bridge 里 `navigateTree(target, { summarize: true })` —— 带 summarize 时
-  // pi 会在共同祖先下面 append 一个 `branch_summary` 条目（label 是 vscode-checkpoint），
-  // 会话叶子落在那个摘要上，于是：
+  // 根因是 bridge 里把 `navigateTree(target, { summarize: true })` 当成**默认**行为 ——
+  // 带 summarize 时 pi 会在共同祖先下面 append 一个 `branch_summary` 条目
+  // （旧代码还给它打了 `vscode-checkpoint` label），会话叶子落在那个摘要上，于是：
   //   · 用户点 4，看到的最新内容是 3 和它的回复（4 被折叠进摘要）；
   //   · 树里堆满 branch / vscode-checkpoint（截图里的缩进逐层加深）。
   //
   // pi 的 `sessionManager.branch(id)` 只做 `this.leafId = id`，**不创建任何条目** ——
-  // 新分支只在「回退之后继续对话」时自然形成。这才是 rewind 该有的语义。
+  // 新分支只在「回退之后继续对话」时自然形成。这才是 rewind 的默认语义。
+  //
+  // 现在 summarize 仍然可达，但必须是**用户显式勾选**（`--summarize` flag），
+  // 不能无条件 `{ summarize: true }`。
   const bridge = fs.readFileSync(path.join(root, "src", "bridge", "pi-vscode-bridge.ts"), "utf8");
   const at = bridge.indexOf('pi.registerCommand("vscode-nav"');
   assert.ok(at > 0, "找不到 vscode-nav 命令");
   const handler = bridge.slice(at, bridge.indexOf("ctx.ui.notify", at));
-  // 去掉注释再断言 —— 这段注释本身就在解释「为什么不要 summarize」，
-  // 直接扫原文会误伤自己
+  // 去掉注释再断言 —— 注释本身就在解释这些规则，直接扫原文会误伤自己
   const code = handler
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .split("\n")
     .filter((line) => !line.trim().startsWith("//"))
     .join("\n");
-  assert.ok(!/summarize:\s*true/.test(code), "rewind 不该带 summarize（会凭空造一个 checkpoint 条目）");
   assert.ok(!/vscode-checkpoint/.test(code), "不该再给节点打 vscode-checkpoint 标签");
-  assert.match(code, /ctx\.navigateTree\(target\)/, "应是纯导航");
+  // summarize 只能来自 flag，且必须是**条件**形式（默认 undefined）
+  assert.match(code, /--summarize/, "summarize 只能通过显式 flag 触发");
+  assert.match(
+    code,
+    /summarize \? \{ summarize: true \} : undefined/,
+    "summarize 必须是条件开关，默认为 undefined（不能无条件开）",
+  );
+  assert.match(code, /ctx\.navigateTree\(target,/, "target 仍然是唯一的导航目标");
 
   // 树里也不显示 pi 的内部结构节点
   const controller = fs.readFileSync(path.join(root, "src", "host", "controller.ts"), "utf8");
@@ -2928,7 +3081,7 @@ test("session tree: 'go here' asks the host for the end of that turn", () => {
   // 树里只显示提问，「回到这里」必须带上 turnEndId，
   // 否则会话会停在提问本身、回答不见了
   const src = fs.readFileSync(path.join(root, "src", "webview-vue", "components", "SessionTree.vue"), "utf8");
-  assert.match(src, /act\('rewind', n\.id, n\.turnEndId\)/, "go here 要传 turnEndId");
+  assert.match(src, /act\('rewind', row\.node\.id, row\.node\.turnEndId\)/, "go here 要传 turnEndId");
   assert.match(src, /endId: turnEndId/, "消息里要带上 endId");
 
   const protocol = fs.readFileSync(path.join(root, "src", "shared", "protocol.ts"), "utf8");
@@ -3000,4 +3153,500 @@ test("css: the rename input is wide enough to actually edit", () => {
     .join("\n");
   assert.match(decls, /width:\s*min\(/, "要给显式宽度（min() 防止窄面板溢出）");
   assert.ok(!/max-width:\s*30%/.test(decls), "不能只靠 max-width —— input 不会自适应内容");
+});
+
+test("empty window: the real working directory is shown instead of a promise about the workspace", async () => {
+  // 场景（用户实测截图）：VS Code 没打开任何文件夹，直接点开 Radian。
+  // 面板能开 —— `resolveStartCwd` 会用 `radian.lastCwd` 兜底建会话，pi 在那个
+  // 旧目录里跑。但旧空态文案写死 “Pi runs in your workspace folder” ——
+  // 这是句假话，而且用户完全看不到 pi 会改哪个项目。
+  const { send, doc } = mountVue();
+  await tick();
+
+  send({
+    type: "init",
+    config: { autoAttachContext: true },
+    state: "idle",
+    // 反斜杠用 String.fromCharCode 拼，避免这个文件被 shell / python 二次转义吃掉
+    cwd: ["E:", "old-project", "demo"].join(String.fromCharCode(92)),
+    hasWorkspace: false,
+  });
+  await tick();
+
+  const empty = doc().querySelector(".empty");
+  assert.ok(empty, "空态应该渲染");
+  assert.match(empty.textContent ?? "", /No folder open/, "空窗口下不能说 'your workspace folder'");
+  assert.match(empty.textContent ?? "", /old-project/, "必须写出 pi 真正跑的目录");
+  assert.ok(empty.querySelector(".empty-cwd"), "路径要有独立样式（等宽 + 底色）");
+
+  // 提示条：空态文案只活到“第一条消息之前”，而风险发生在按发送键的那一刻，
+  // 所以必须有一条常驻在输入框旁边的提示。
+  const bar = doc().querySelector(".no-workspace");
+  assert.ok(bar, "无工作区时要有常驻提示条");
+  assert.match(bar?.textContent ?? "", /old-project/, "提示条也要写出真实目录");
+  assert.ok(bar?.querySelector(".no-workspace-btn"), "要给出打开文件夹的入口");
+});
+
+test("empty window: nothing extra is shown when a workspace folder is open", async () => {
+  // 有工作区时目录是用户自己选的、确定的 —— 再常驻一条“正在用你的文件夹”只会是噪音。
+  const { send, doc } = mountVue();
+  await tick();
+
+  send({ type: "init", config: { autoAttachContext: true }, state: "idle", cwd: "E:\\proj", hasWorkspace: true });
+  await tick();
+
+  assert.equal(doc().querySelector(".no-workspace"), null, "有工作区时不该出现提示条");
+  assert.match(doc().querySelector(".empty")?.textContent ?? "", /workspace folder/, "有工作区时保留原文案");
+});
+
+test("css: the no-folder bar shares the input box's horizontal padding", () => {
+  // 截图验证过：两者用 96px（clamp 中段）时如果一边写 `24px` 就会错位。
+  // `--composer-pad` 必须定义在 `.app` 上 —— `.no-workspace` 是 `.composer-wrap` 的
+  // 兄弟节点，读不到对方的局部变量，只能各写一份 clamp()，改一处就会不同步。
+  const css = fs.readFileSync(path.join(root, "src", "webview-vue", "styles.css"), "utf8");
+  const flat = css.replace(/\r\n/g, "\n");
+
+  const appAt = flat.indexOf(".app {");
+  assert.ok(appAt > 0, "缺少 .app 规则");
+  const appRule = flat.slice(appAt, flat.indexOf("\n}", appAt));
+  assert.match(appRule, /--composer-pad:\s*clamp\(/, "--composer-pad 必须定义在 .app 上供兄弟节点继承");
+
+  const wrapAt = flat.indexOf(".composer-wrap {");
+  const wrapRule = flat.slice(wrapAt, flat.indexOf("\n}", wrapAt));
+  assert.ok(!/--composer-pad:/.test(wrapRule), ".composer-wrap 不该再重复定义这个变量");
+  assert.match(wrapRule, /padding:[^;]*var\(--composer-pad\)/, ".composer-wrap 要用共享变量");
+
+  const barAt = flat.indexOf(".no-workspace {");
+  assert.ok(barAt > 0, "缺少 .no-workspace 规则");
+  const barRule = flat.slice(barAt, flat.indexOf("\n}", barAt));
+  assert.match(barRule, /margin:[^;]*var\(--composer-pad\)/, "提示条左右必须跟输入框对齐");
+  assert.ok(!/margin:[^;]*\b24px\b/.test(barRule), "不能硬编码 24px —— 宽面板下 clamp 会给出 96px");
+  // 长路径不能把按钮挤出去：flex 子项默认 min-width: auto，省略号永远不触发
+  assert.match(flat, /\.no-workspace-text\s*\{[^}]*min-width:\s*0/s, ".no-workspace-text 需要 min-width: 0");
+});
+
+test("auth banner: no credentials shows a plain hint, with no action buttons", async () => {
+  // 设计决定：认证这块**只提示，不做登录**。
+  // 早期版本在 banner 上放 Sign in / Recheck，要复刻 pi 的登录流程
+  // （选方式 → 选 provider → 浏览器/粘贴 key，需要真实 TTY），做出来比用户
+  // 自己去终端跑 `pi` 再 `/login` 还绕。现在只把话讲清楚。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: { autoAttachContext: true }, state: "idle", model: "M", hasWorkspace: true });
+  await tick();
+  assert.equal(doc().querySelector(".banner"), null, "健康状态下不该有 banner");
+
+  send({ type: "authStatus", status: "not_ready", provider: "deepseek", reason: "credentials_not_configured" });
+  await tick();
+
+  const banner = doc().querySelector(".banner");
+  assert.ok(banner, "没凭证时要出现 banner");
+  assert.ok(banner.classList.contains("banner-warn"), "认证问题用 warn 色，不是 error 红");
+  const text = banner.textContent ?? "";
+  assert.match(text, /deepseek has no credentials/, "要写出是哪个 provider");
+  // 给出可执行的下一步：终端跑 pi，再 /login。光说“没凭证”等于没说。
+  assert.match(text, /\/login/, "要告诉用户去 pi 里用 /login");
+  assert.equal(banner.querySelectorAll("button").length, 0, "只提示，不放按钮");
+});
+
+test("auth banner: an unknown provider points at /model instead of /login", async () => {
+  // 用户环境实测：`model.provider` 字面量就是 "unknown"，pi 自己都认不出。
+  // 这种情况让他去登录是徒劳的（`pi auth login unknown` 只会报 Unknown provider），
+  // 正确的下一步是在 pi 里重选模型。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "models",
+    models: [{ id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1", provider: "x" }],
+    currentId: "deepseek-v4.1-flash-1017",
+  });
+  send({ type: "authStatus", status: "not_ready", provider: "unknown", reason: "provider_unknown" });
+  await tick();
+
+  const text = doc().querySelector(".banner")?.textContent ?? "";
+  assert.ok(!/unknown (has|does)/i.test(text), `不能把字面量 unknown 当 provider 名读出来：${text}`);
+  assert.ok(!text.includes("undefined"), `不能渲染出 undefined：${text}`);
+  assert.match(text, /can't tell which provider/, "要说清楚是 pi 认不出 provider");
+  assert.match(text, /\/model/, "引导去 /model 而不是 /login");
+});
+
+test("auth banner: zero providers and expired credentials get their own wording", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+
+  send({ type: "authStatus", status: "not_ready", reason: "no_providers" });
+  await tick();
+  assert.match(doc().querySelector(".banner")?.textContent ?? "", /No provider configured/, "零 provider 要有独立文案");
+
+  send({ type: "authStatus", status: "invalid", provider: "github", reason: "invalid_state" });
+  await tick();
+  const text = doc().querySelector(".banner")?.textContent ?? "";
+  assert.match(text, /no longer valid/, "凭证过期要说清楚");
+  assert.match(text, /github/, "要写出是哪个 provider");
+});
+
+test("auth banner: ready or inconclusive probes never show anything", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+
+  send({ type: "authStatus", status: "ready", provider: "qwen", authType: "api_key" });
+  await tick();
+  assert.equal(doc().querySelector(".banner"), null, "探测通过就不该有任何提示");
+
+  // `unknown` = 探测自身失败（pi 不在 / 超时 / 输出不是 JSON）。
+  // 用户没做错任何事，绝不能因为“探测不出来”去敲他一记。
+  send({ type: "authStatus", status: "unknown", provider: "qwen" });
+  await tick();
+  assert.equal(doc().querySelector(".banner"), null, "探测失败要静默");
+});
+
+test("auth banner: connection failure outranks auth", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({ type: "authStatus", status: "not_ready", provider: "qwen" });
+  await tick();
+  assert.ok(doc().querySelector(".banner-warn"), "先只有认证 banner");
+
+  send({ type: "state", state: "error", detail: "pi crashed" });
+  await tick();
+  const banner = doc().querySelector(".banner");
+  assert.ok(banner?.classList.contains("banner-error"), "连接错误应该接管 banner");
+  assert.match(banner?.textContent ?? "", /pi crashed/);
+  const buttons = [...banner.querySelectorAll("button")].map((b) => b.textContent?.trim());
+  assert.deepEqual(buttons, ["Restart"], "连接错误才需要动作按钮");
+});
+
+test("css: the auth banner keeps its text inside a narrow panel", () => {
+  // 认证文案很长（带 provider 名和指令），窄面板下靠这两个属性才不会撑破或裁掉。
+  const css = fs.readFileSync(path.join(root, "src", "webview-vue", "styles.css"), "utf8");
+  const flat = css.replace(/\r\n/g, "\n");
+  const bannerAt = flat.lastIndexOf(".banner {");
+  const bannerRule = flat.slice(bannerAt, flat.indexOf("\n}", bannerAt));
+  assert.match(bannerRule, /min-width:\s*0/, ".banner 需要 min-width: 0（column flex 子项不被 min-content 顶开）");
+  assert.match(flat, /\.banner-text\s*\{[^}]*min-width:\s*0/s, ".banner-text 需要 min-width: 0");
+  assert.match(flat, /\.banner-text\s*\{[^}]*overflow-wrap:\s*anywhere/s, "长 provider 名必须允许断行");
+  // 登录功能移除后，这些样式不该再留着
+  assert.ok(!/\.banner-spinner/.test(flat), ".banner-spinner 应随 Recheck 一起删除");
+  assert.ok(!/\.banner-btn-quiet/.test(flat), ".banner-btn-quiet 应随次要按钮一起删除");
+});
+
+test("banner: pi not found offers the piPath setting, not a folder picker", () => {
+  // 遗留 bug：`conn === "missing"`（找不到 pi）时按钮是 “Open Folder…” —— 那是
+  // “没打开工作区”时代的文案。pi 找不到跟文件夹毫无关系，点它只会弹文件夹选择框。
+  // 用户实际遇到的疑问就是「没装 pi 到底提示什么」。
+  const { send, doc } = mountVue();
+  return (async () => {
+    await tick();
+    send({
+      type: "init",
+      config: {},
+      state: "missing",
+      detail: "pi executable not found. Install pi (https://pi.dev) or set radian.piPath, then restart.",
+      hasWorkspace: true,
+    });
+    await tick();
+
+    const banner = doc().querySelector(".banner");
+    assert.ok(banner, "找不到 pi 必须显示 banner");
+    const text = banner.textContent ?? "";
+    assert.match(text, /pi executable not found/, "文案要说清楚是找不到 pi");
+    assert.match(text, /pi\.dev/, "要给出安装地址");
+    assert.match(text, /radian\.piPath/, "要告诉用户可以手动指定路径");
+
+    const buttons = [...banner.querySelectorAll("button")].map((b) => b.textContent?.trim());
+    assert.deepEqual(buttons, ["Open settings"], "按钮应该打开设置，而不是选文件夹");
+  })();
+});
+
+test("banner: a crashed pi still offers Restart", async () => {
+  // 对照组：进程崩了要的是重启，跟打开设置无关
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "error", detail: "pi exited with code 1", hasWorkspace: true });
+  await tick();
+  const banner = doc().querySelector(".banner");
+  assert.match(banner?.textContent ?? "", /pi exited with code 1/);
+  const buttons = [...(banner?.querySelectorAll("button") ?? [])].map((b) => b.textContent?.trim());
+  assert.deepEqual(buttons, ["Restart"]);
+});
+
+// ------------------------------------------------- 历史分页（load earlier）----
+
+test("history paging: reset only carries a window, the rest is announced via total", async () => {
+  // 以前 host 会 `messages.slice(-500)` 后**丢掉**其余部分，于是
+  // 「Show earlier messages」永远翻不到最早（用户实测反馈）。现在 host 留着全部，
+  // reset 只发一批，靠 total 告诉前端“上面还有多少”。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  const window = Array.from({ length: 500 }, (_, i) => ({
+    id: "m" + i,
+    role: "user",
+    blocks: [{ kind: "text", text: "msg " + i }],
+    timestamp: i,
+  }));
+  send({ type: "reset", messages: window, total: 4821 });
+  await tick();
+
+  const btn = [...doc().querySelectorAll("button")].find((b) => /Load earlier/.test(b.textContent ?? ""));
+  assert.ok(btn, "还有未加载的历史时必须给出入口");
+  assert.match(btn.textContent ?? "", /4321 more/, "要如实写出还剩多少条");
+});
+
+test("history paging: clicking Load earlier asks the host for the batch before the oldest id", async () => {
+  const { send, doc, posted } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [
+      { id: "m100", role: "user", blocks: [{ kind: "text", text: "oldest loaded" }], timestamp: 1 },
+      { id: "m101", role: "user", blocks: [{ kind: "text", text: "newer" }], timestamp: 2 },
+    ],
+    total: 900,
+  });
+  await tick();
+
+  const btn = [...doc().querySelectorAll("button")].find((b) => /Load earlier/.test(b.textContent ?? ""));
+  assert.ok(btn, "缺少按钮");
+  // jsdom 的 Event 构造器要从同一个 window 拿，不能用 doc() 二次调用
+  const view = doc().defaultView;
+  btn.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+
+  const req = posted.find((m) => m.type === "loadEarlier");
+  assert.ok(req, "必须向宿主请求更早的消息");
+  // 用 id 而不是 offset：两边计数容易漂，id 查找是幂等的
+  assert.equal(req.before, "m100", "要报“我手里最早的那条”");
+});
+
+test("history paging: prependMessages puts older messages on top without losing the rest", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [{ id: "m5", role: "user", blocks: [{ kind: "text", text: "current oldest" }], timestamp: 5 }],
+    total: 20,
+  });
+  await tick();
+
+  send({
+    type: "prependMessages",
+    messages: [
+      { id: "m3", role: "user", blocks: [{ kind: "text", text: "older A" }], timestamp: 3 },
+      { id: "m4", role: "user", blocks: [{ kind: "text", text: "older B" }], timestamp: 4 },
+    ],
+  });
+  await tick();
+
+  const texts = [...doc().querySelectorAll(".user-text")].map((e) => e.textContent?.trim());
+  assert.ok(texts.some((t) => t?.includes("older A")), "更早的消息要出现在列表里");
+  assert.ok(texts.some((t) => t?.includes("current oldest")), "原有消息不能丢");
+});
+
+test("history paging: no Load button once everything is loaded", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  // total === messages.length → 已经到底
+  send({
+    type: "reset",
+    messages: [{ id: "m1", role: "user", blocks: [{ kind: "text", text: "only" }], timestamp: 1 }],
+    total: 1,
+  });
+  await tick();
+  const btn = [...doc().querySelectorAll("button")].find((b) => /Load earlier/.test(b.textContent ?? ""));
+  assert.equal(btn, undefined, "全部加载完就不该再有这个按钮");
+});
+
+test("history paging: discarding history is announced instead of silently swallowed", async () => {
+  // 超过 host 内存上限（50000）才会真的丢。丢了就必须说 ——
+  // 否则用户会像之前那样对着一个点不动的按钮猜。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [{ id: "m1", role: "user", blocks: [{ kind: "text", text: "x" }], timestamp: 1 }],
+    total: 50001,
+    truncated: 1,
+  });
+  await tick();
+  const note = doc().querySelector(".truncated-note");
+  assert.ok(note, "被丢弃时必须有个告知条");
+  assert.match(note.textContent ?? "", /discarded/, "要说清楚是被丢弃了");
+});
+
+// ------------------------------------------- 回合窗口 + 只看对话（A + B）----
+
+/**
+ * 造一批「工具密集」的消息：每个回合 = 1 条 user + N 条只带 toolcall 的 assistant。
+ *
+ * 这正是用户遇到的形态（实测一个 305 entry 的会话：
+ * 25 user + 135 assistant + 144 toolResult）——
+ * 按**条数**切窗口时这些工具行会把提问挤出视野。
+ */
+function toolHeavySession(turns, toolsPerTurn = 6) {
+  const msgs = [];
+  let n = 0;
+  for (let t = 0; t < turns; t++) {
+    msgs.push({
+      id: "u" + t,
+      role: "user",
+      blocks: [{ kind: "text", text: "question " + t }],
+      timestamp: n++,
+    });
+    for (let k = 0; k < toolsPerTurn; k++) {
+      msgs.push({
+        id: `a${t}_${k}`,
+        role: "assistant",
+        blocks: [{ kind: "toolcall", toolCallId: `t${t}_${k}`, toolName: "bash" }],
+        timestamp: n++,
+      });
+    }
+    msgs.push({
+      id: "ans" + t,
+      role: "assistant",
+      blocks: [{ kind: "text", text: "answer " + t }],
+      timestamp: n++,
+    });
+  }
+  return msgs;
+}
+
+test("turn window: the window is counted in turns, so early prompts stay visible", async () => {
+  // 用户原话：「我能看到的最老对话只有工具调用」。
+  // 根因是窗口按消息条数切，而一条回合里有 6+ 条工具消息。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  const msgs = toolHeavySession(20); // 20 回合 × 8 条 = 160 条
+  send({ type: "reset", messages: msgs, total: msgs.length });
+  await tick();
+
+  const texts = [...doc().querySelectorAll(".user-text")].map((e) => e.textContent?.trim());
+  // 12 回合窗口 → 应该看到最后 12 个提问（question 8 … question 19）
+  assert.ok(texts.includes("question 19"), "最新一回合要在");
+  assert.ok(texts.includes("question 8"), `12 回合窗口应从 question 8 开始，实际看到：${texts.slice(0, 3).join(" | ")}`);
+  assert.ok(!texts.includes("question 7"), "超出 12 回合的更早内容应被折叠");
+  // 关键：窗口不能再被工具消息填满 —— 每个可见回合都必须带着自己的提问
+  assert.ok(texts.length >= 12, `窗口内应至少有 12 个提问，实际 ${texts.length}`);
+});
+
+test("turn window: the button counts turns, not messages", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  const msgs = toolHeavySession(20);
+  send({ type: "reset", messages: msgs, total: msgs.length });
+  await tick();
+
+  const btn = [...doc().querySelectorAll("button")].find((b) => /earlier turn/.test(b.textContent ?? ""));
+  assert.ok(btn, "应该有一个展开更早回合的入口");
+  // 20 回合 - 12 回合窗口 = 8
+  assert.match(btn.textContent ?? "", /\b8 earlier turns\b/, `按钮文案要按回合计数：${btn.textContent}`);
+});
+
+test("turn window: expanding shows the remaining turns and hides the button", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  const msgs = toolHeavySession(20);
+  send({ type: "reset", messages: msgs, total: msgs.length });
+  await tick();
+
+  const btn = [...doc().querySelectorAll("button")].find((b) => /earlier turn/.test(b.textContent ?? ""));
+  const view = doc().defaultView;
+  btn.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+
+  const texts = [...doc().querySelectorAll(".user-text")].map((e) => e.textContent?.trim());
+  assert.ok(texts.includes("question 0"), "展开后最早的提问也要出现");
+  assert.equal(
+    [...doc().querySelectorAll("button")].some((b) => /earlier turn/.test(b.textContent ?? "")),
+    false,
+    "全部展开后按钮应该消失",
+  );
+});
+
+test("conversation-only toggle: hides assistant messages that only carry a tool call", async () => {
+  // 等价于 pi TUI 的 `app.tree.filter.noTools`。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({ type: "reset", messages: toolHeavySession(3, 4), total: 18 });
+  await tick();
+
+  const toolCards = () => doc().querySelectorAll(".tool-card").length;
+  assert.ok(toolCards() > 0, "默认应该显示工具调用");
+
+  const toggle = [...doc().querySelectorAll(".icon-btn")].find((b) => /conversation only|tool calls/i.test(b.getAttribute("title") ?? ""));
+  assert.ok(toggle, "工具栏应该有「只看对话」开关");
+  const view = doc().defaultView;
+  toggle.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+
+  assert.equal(toolCards(), 0, "开启后工具卡应全部隐藏");
+  // 但对话本身不能少
+  const texts = [...doc().querySelectorAll(".user-text")].map((e) => e.textContent?.trim());
+  assert.ok(texts.includes("question 0"), "提问要保留");
+});
+
+test("conversation-only toggle: keeps messages that mix text and tool calls", async () => {
+  // 判据是「**全部** block 都是 toolcall」才隐藏 ——
+  // 带正文的消息即使夹着工具调用也必须保留，否则会把用户要读的内容一起藏掉。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [
+      { id: "u0", role: "user", blocks: [{ kind: "text", text: "do it" }], timestamp: 1 },
+      {
+        id: "a0",
+        role: "assistant",
+        blocks: [
+          { kind: "text", text: "let me check" },
+          { kind: "toolcall", toolCallId: "t0", toolName: "bash" },
+        ],
+        timestamp: 2,
+      },
+      { id: "a1", role: "assistant", blocks: [{ kind: "toolcall", toolCallId: "t1", toolName: "bash" }], timestamp: 3 },
+      { id: "a2", role: "assistant", blocks: [{ kind: "text", text: "done" }], timestamp: 4 },
+    ],
+    total: 4,
+  });
+  await tick();
+
+  const toggle = [...doc().querySelectorAll(".icon-btn")].find((b) => /conversation only|tool calls/i.test(b.getAttribute("title") ?? ""));
+  const view = doc().defaultView;
+  toggle.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+
+  const body = doc().querySelector(".messages-inner")?.textContent ?? "";
+  assert.match(body, /let me check/, "带正文的混合消息必须保留");
+  assert.match(body, /done/, "纯文本回复当然保留");
+});
+
+test("conversation-only toggle: marked active so the state is visible", async () => {
+  // 光换图标颜色不够（深色主题下两个前景色差别很小），要有底色 + aria-pressed。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  await tick();
+  const toggle = [...doc().querySelectorAll(".icon-btn")].find((b) => /conversation only|tool calls/i.test(b.getAttribute("title") ?? ""));
+  assert.equal(toggle.getAttribute("aria-pressed"), "false", "默认关");
+  assert.equal(toggle.classList.contains("icon-btn-active"), false);
+
+  const view = doc().defaultView;
+  toggle.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+  const after = [...doc().querySelectorAll(".icon-btn")].find((b) => /conversation only|tool calls/i.test(b.getAttribute("title") ?? ""));
+  assert.equal(after.getAttribute("aria-pressed"), "true");
+  assert.ok(after.classList.contains("icon-btn-active"), "开启时要有可见的激活态");
 });

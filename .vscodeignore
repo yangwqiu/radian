@@ -28,6 +28,14 @@ tsconfig.webview-vue.json
 
 # ---- pi 在自测时创建的文件 ----
 pi-session-*.html
+
+# ---- 凭据与 Windows 垃圾文件：绝不能进安装包 ----
+# `vsx_token` 是发布用的 PAT；`nul` 是 `> nul` 重定向在仓库根目录留下的文件。
+# 它们不会进 git（.gitignore 挡了），但 .vscodeignore 是**另一套**规则 ——
+# 不在这里再挡一次，它们照样会被打进 vsix 里发出去。
+vsx_token
+.vsx_token
+nul
 empty.txt
 untitled.txt
 hello-test.md

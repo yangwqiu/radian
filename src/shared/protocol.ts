@@ -114,9 +114,50 @@ export interface SessionTreeNode {
 }
 
 export type HostMessage =
-  | { type: "init"; config: WebviewConfig; state: ConnState; detail?: string; model?: string; sessionName?: string }
+  | {
+      type: "init";
+      config: WebviewConfig;
+      state: ConnState;
+      detail?: string;
+      model?: string;
+      sessionName?: string;
+      /**
+       * 这个会话真正在哪个目录下跑 pi（`controller.cwd`，建 tab 时就固定了）。
+       *
+       * 为什么要下发：空窗口也能打开 Radian（靠 `radian.lastCwd` 兜底），
+       * 但那时**没有工作区文件夹**，用户完全看不到 pi 会往哪个目录写文件。
+       * 曾经空态文案写死了 “Pi runs in your workspace folder”，在空窗口下
+       * 是句假话 —— 实际跑的是几个月前的某个旧项目目录。
+       */
+      cwd?: string;
+      /**
+       * 当前窗口是否打开了工作区文件夹。
+       *
+       * 不用 `folders` 消息判断，是因为那条消息的到达时机受 `postFolders()`
+       * 调用点影响；这个字段跟着 init 一起来，视图侧第一帧就能用。
+       */
+      hasWorkspace?: boolean;
+    }
   | { type: "state"; state: ConnState; detail?: string; model?: string; sessionName?: string }
-  | { type: "reset"; messages: UIMessage[] }
+  /**
+   * 整份会话内容重放（切会话 / 重建历史）。
+   *
+   * `total` 是 host 手里的**完整**条数 —— 前端据此决定顶部按钮显示
+   * 「Load earlier (N more)」还是「Show earlier messages」（本地窗口）。
+   * 不带 `total` 时按 `messages.length` 理解（没有更多可加载）。
+   *
+   * `truncated` 是**真的丢了**的条数（超过 host 内存上限时才非零）——
+   * 这种情况必须告诉用户，否则又变成「以为能翻到最早但翻不到」。
+   */
+  | { type: "reset"; messages: UIMessage[]; total?: number; truncated?: number }
+  /**
+   * 往前补一批更早的消息（用户点「Load earlier」）。
+   *
+   * 之所以要分批而不是一次全发：`postMessage` 是 JSON 序列化传输，
+   * 10MB 级的 payload 会让面板明显卡一下（实测 2 KB/条，5000 条就是 10MB）。
+   * 每批 `MESSAGE_WINDOW` 条 ≈ 1MB，无感。
+   */
+  | { type: "prependMessages"; messages: UIMessage[] }
   | { type: "toolsSync"; tools: ToolState[] }
   | { type: "messageStart"; message: UIMessage }
   | { type: "delta"; messageId: string; blockIndex: number; kind: "text" | "thinking"; delta: string }
@@ -149,7 +190,14 @@ export type HostMessage =
   | { type: "permissionRequest"; request: PermissionRequest }
   | { type: "permissionResolved"; id: string; outcome: "allowed" | "denied" | "expired" }
   | { type: "permissionConfig"; config: PermissionConfig }
-  | { type: "sessionTree"; nodes: SessionTreeNode[]; leafId?: string }
+  /**
+   * 会话树。
+   *
+   * `skipped` 是会话文件里**解析失败被跳过**的行数。非零时说明文件被截断过
+   * （实测用户的一个会话 313 行里有 3 行是坏的），树本身仍然可用，
+   * 但要告诉用户 —— 否则他会疑惑“为什么少了一轮”。
+   */
+  | { type: "sessionTree"; nodes: SessionTreeNode[]; leafId?: string; skipped?: number }
   /**
    * fork / rewind 的结果回执。
    *
@@ -159,6 +207,19 @@ export type HostMessage =
    */
   | { type: "forkResult"; entryId: string; kind: "fork" | "edit" | "rewind"; ok: boolean }
   | { type: "models"; models: { id: string; name: string; provider: string }[]; currentId?: string }
+  /**
+   * 当前 provider 的认证探测结果（来自 `pi auth check`，见 host/authCheck.ts）。
+   *
+   * 为什么要单独一条消息：这不是“连接状态”（进程还活着），
+   * 而是“进程活着但没凭证” —— 用 `conn` 字段表达会把两种语义搅在一起，
+   * 而 banner 的文案完全不同（restart vs 去终端登录）。
+   *
+   * `unknown` 是探测自身失败，视图层**不应展示**任何东西。
+   *
+   * 这个功能**只负责提示**，不做登录（早期版本试过在插件里发起 `pi auth login`，
+   * 但 pi 的登录需要真实 TTY + 多轮交互，做出来的引导比用户自己去终端跑 `pi` 还绕）。
+   */
+  | { type: "authStatus"; status: "ready" | "not_ready" | "invalid" | "unknown"; provider?: string; reason?: string; authType?: string }
   | { type: "thinkingLevels"; levels: string[]; current?: string }
   | { type: "sessionFlags"; autoCompaction: boolean; autoRetry: boolean; steeringMode: string }
   | { type: "commands"; commands: { name: string; description?: string; source?: string }[] }
@@ -229,6 +290,14 @@ export type WebviewMessage =
   | { type: "showLogs" }
   | { type: "openHistory" }
   | { type: "requestTree" }
+  /**
+   * 请求更早的一批消息。
+   *
+   * 带 `before`（当前前端最早那条的 id）而不是 offset —— 两边各自维护
+   * 「加载到第几条」很容易漂（流式追加、消息裁剪都会让它失准），
+   * 用 id 定位则是幂等的：找不到就说明没有更早的了。
+   */
+  | { type: "loadEarlier"; before: string }
   | { type: "forkAt"; entryId: string; edit: boolean }
   /**
    * 回到会话树里的某个节点（丢弃它之后的对话，旧分支仍留在树里）。
@@ -236,7 +305,19 @@ export type WebviewMessage =
    * 与 `forkAt(edit: true)` 的差别只在于**不回填输入框** ——
    * 这是「我 edit+resend 之后想回到原来的内容」的路径。
    */
-  | { type: "rewindTo"; entryId: string; endId?: string }
+  | {
+      type: "rewindTo";
+      entryId: string;
+      endId?: string;
+      /**
+       * 是否让 pi 给「被离开的分支」生成摘要，并把摘要挂到新分支上。
+       *
+       * 默认不传 / false：和以前完全一样（不花 LLM 调用、不产生 `branch_summary` 条目）。
+       * 用户在树面板里勾选 `summarize the branch I leave` 时才是 true：
+       * 代价是慢（120s 超时）、费钱，好处是回退后模型能继承旧分支的结论。
+       */
+      summarize?: boolean;
+    }
   | { type: "exportSession"; format: "html" | "markdown" }
   | { type: "requestModels" }
   | { type: "setModel"; provider: string; modelId: string }
@@ -265,6 +346,14 @@ export type WebviewMessage =
   | { type: "switchTab"; id: string }
   | { type: "closeTab"; id: string }
   | { type: "openFolder" }
+  /**
+   * 打开 `radian.piPath` 的设置页。
+   *
+   * 用途：banner 报「pi executable not found」时给用户一个能真正解决问题的入口。
+   * 早期这里的按钮写的是 “Open Folder…”（那是“没打开工作区”时代的遗留），
+   * pi 找不到跟文件夹毫无关系，点它只会打开一个文件夹选择框。
+   */
+  | { type: "openSettings"; query: string }
   | { type: "confirmResponse"; id: string; confirmed: boolean }
   | { type: "retry" }
   | { type: "editMessage"; id: string }

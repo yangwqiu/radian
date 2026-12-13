@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.2.0
+
+Long sessions were the theme of this release: the session tree now reads the session file directly
+instead of asking the running agent, and the transcript window is measured in turns rather than
+message count.
+
+### Session tree
+- **Reads the session file directly.** The tree no longer depends on the `pi` process being alive:
+  it still works while the agent restarts or after it crashed. Corrupted lines in the file are
+  skipped and reported (`N entries were corrupted and skipped`) instead of making the whole tree
+  fail to load. Files written with thousands of entries no longer hit a stack overflow.
+- A vertical `↳ your current branch` / `↳ other branch` separator marks where one branch ends and
+  another begins — previously, with indentation capped at 200px, an old branch tail could look like
+  the parent of the current branch.
+- The **current** marker now follows the branch you rewound to, not whatever the file happens to
+  end with. The visible window always contains the current entry.
+- `go here` gained an optional **summarize the branch I leave** checkbox (off by default — it costs
+  an extra model call). The choice persists across reloads.
+
+### Transcript
+- The visible window is measured in **turns** (12), not message count. On tool-heavy sessions the
+  old 150-message window was almost entirely tool rows, so the earliest thing you could scroll to
+  was a `bash` card rather than a prompt.
+- New **conversation only** toggle hides assistant messages that carry nothing but a tool call.
+- `Show N earlier turns` reports turns, and `Load earlier messages` fetches older history from the
+  host in windows instead of dropping it.
+
+### Workspace and authentication
+- With no folder open the panel now shows the directory `pi` actually runs in and offers an
+  `Open Folder` entry, instead of claiming it runs in "your workspace folder".
+- Radian now tells you when the selected provider has no usable credentials (`ready` /
+  `not_ready` / `invalid`, probed with `pi auth check`), instead of only failing on the first send.
+  Radian does **not** try to run the sign-in flow itself — it points at `pi` in a terminal, where
+  the interactive login actually works.
+- `prompt failed` messages no longer append absolute documentation paths containing your username.
+
+### Compatibility
+- Verified against `pi` **1.10.0** as well as 1.5.2. The RPC surface and the session-file format are
+  unchanged between the two (no commands added or removed; `SessionEntryBase` fields identical), and
+  the injected bridge extension loads on both.
+
+### Fixes
+- `pathKey` resolves paths using the platform it was asked about rather than the platform it runs
+  on. The previous behaviour made the extension treat `E:\proj\a.ts` and `e:/proj/a.ts` as two
+  files on some systems, and broke the cross-platform test suite.
+
 ## 0.1.0
 
 First public release: turns the [`pi`](https://github.com/earendil-works/pi) terminal agent into a

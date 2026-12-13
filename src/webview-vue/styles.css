@@ -63,6 +63,12 @@
   --md-secondary-container: color-mix(in srgb, var(--md-secondary) 14%, var(--md-surface));
   --md-tertiary: var(--vscode-charts-purple, var(--md-primary-text));
   --md-tertiary-container: color-mix(in srgb, var(--md-tertiary) 14%, var(--md-surface));
+  /* 容器色上的前景（M3 里叫 on-tertiary-container）。
+     不能直接用 `--md-tertiary`：charts-purple 是 #b180d7 这种中等亮度的紫，
+     压在 14% 混白的浅紫底上对比度只有 2.5:1 左右，13px 正文读不清。
+     按 M3 的做法把色相往正文色里压：35% 紫 + 65% on-surface ——
+     色相还在（一眼能看出“这是提示不是错误”），对比度升到 6:1 以上。 */
+  --md-on-tertiary-container: color-mix(in srgb, var(--md-tertiary) 35%, var(--md-on-surface));
 
   /* 表面（surface）与容器层级：M3 用**色阶**而不是只用阴影表达高低。
      这里额外叠一层 4%~7% 的强调色（M3 的 surfaceTint 思路）：色相仍然来自用户主题的
@@ -469,6 +475,11 @@ body {
   display: flex;
   flex-direction: column;
   height: 100vh;
+  /* 输入区水平内边距。
+     定义在这里而不是 `.composer-wrap` 内部，是因为输入框**外面**的
+     “未打开文件夹”提示条（`.no-workspace`）也要跟它左右对齐 ——
+     兄弟节点读不到对方的局部变量，只能重复写一份 clamp()，改一处就会错位。 */
+  --composer-pad: clamp(24px, 12%, 96px);
 }
 
 /* ---- session history floating popup ---- */
@@ -2431,6 +2442,70 @@ mark {
   font-weight: 400;
   font-size: 0.9em;
 }
+/**
+ * Header 里的「当前分支有多长」。
+ *
+ * `go here` 把会话切回某一刻之后，旧分支不会被删（仍完整地留在树里），
+ * 只是不算当前分支。用户看到“一大片灰”时会以为树算错了，
+ * 这个计数就是“你只在这条 4 条的链上，台上那 275 条是你走过的旁支”的直接回答。
+ */
+.tree-branch-count {
+  margin-left: 2px;
+  padding: 0 6px;
+  border-radius: 8px;
+  font-weight: 400;
+  font-size: 0.78em;
+  color: var(--md-on-primary-container, var(--vscode-descriptionForeground));
+  background: color-mix(in srgb, var(--md-primary-container, var(--vscode-focusBorder)) 45%, transparent);
+  flex-shrink: 0;
+}
+/**
+ * 跨分支分隔条。
+ *
+ * 树的缩进有 200px 上限，旁支尾巴（depth 275）和当前分支开头（depth 1）
+ * 在窗口里会紧挨在一起 —— 没有这条分隔，看起来就是“我的最新对话上面挂着
+ * 两百多层灰掉的父节点”（用户实测反馈）。分隔条把两条链断成两段，
+ * 顺便告诉你下面是哪条分支。
+ */
+.tree-branch-sep {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 8px 3px;
+  padding-top: 5px;
+  font-size: 0.75em;
+  letter-spacing: 0.02em;
+  color: var(--vscode-descriptionForeground);
+  border-top: 1px dashed color-mix(in srgb, var(--md-on-surface-variant) 40%, transparent);
+}
+.tree-branch-sep.tree-offbranch {
+  opacity: 0.55;
+}
+/**
+ * 树面板顶部的选项行（目前只有 `summarize the branch I leave`）。
+ *
+ * 放在 body 顶部而不是 header：header 已经挤了 5 个图标按钮，
+ * 再塞一个开关会把标题挤没；而“回退时要不要摘要”是一次性决定，不需要一直盯着。
+ * 用户勾选后立即发送并持久化（下次打开面板沿用）。
+ */
+.tree-opt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 8px 4px;
+  padding: 2px 0;
+  font-size: 0.82em;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+  user-select: none;
+}
+.tree-opt input {
+  margin: 0;
+  cursor: pointer;
+}
+.tree-opt:hover {
+  color: var(--md-primary-text, var(--vscode-foreground));
+}
 /* 深度引导线：不靠无限缩进表达层级，而是在左侧画一条淡竖线 */
 .tree-row[data-depth] {
   position: relative;
@@ -2452,8 +2527,9 @@ mark {
 
 .composer-wrap {
   position: relative;
-  /* 水平内边距抽成变量：@ / 命令补全菜单要**和输入框左右对齐**（不能贴在 wrap 边缘） */
-  --composer-pad: clamp(24px, 12%, 96px);
+  /* 水平内边距抽成变量：@ / 命令补全菜单要**和输入框左右对齐**（不能贴在 wrap 边缘）。
+     变量本身定义在 :root —— 输入框外面的“未打开文件夹”提示条也要用它对齐，
+     定义在局部的话兄弟节点拿不到，只能重复写一份 clamp()，两边一改就错位。 */
   padding: 6px var(--composer-pad) 8px;
   flex-shrink: 0;
 }
@@ -3262,6 +3338,75 @@ mark {
   margin-top: 56px;
   text-align: center;
 }
+
+/* 空窗口时把真实工作目录嵌在空态文案里。
+   用等宽字体 + 轻微底色，让它一眼是「路径」而不是句子的一部分 ——
+   用户需要快速确认这个目录对不对，不能跟正文混在一起。
+   `word-break: break-all` 是必需的：Windows 长路径没有空格，
+   不拆分会直接撑出容器导致横向滚动条。 */
+.empty-cwd {
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  font-size: 0.95em;
+  padding: 1px 5px;
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface);
+  word-break: break-all;
+}
+
+/* ---- 空窗口常驻提示条 ----
+   位置在输入框正上方：风险就发生在用户按发送的那一刻，提示必须和输入框同屏。
+   用 tertiary 容器色（棕）而不是 error 色 —— 这不是错误，是一种需要注意的状态；
+   真正的错误由 banner 用 error 色表达，两者不能混。 */
+.no-workspace {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 左右必须与输入框同宽：两边都用 --composer-pad（定义在 :root） */
+  margin: 0 var(--composer-pad) 6px;
+  padding: 4px 4px 4px 10px;
+  border-radius: var(--md-radius-full);
+  background: var(--md-tertiary-container);
+  color: var(--md-on-tertiary-container);
+  font-size: var(--md-label-medium);
+  line-height: 16px;
+}
+
+.no-workspace-text {
+  /* flex 子项默认 min-width: auto，省略号/换行都失效，长路径会把按钮挤出去 */
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.no-workspace-cwd {
+  font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+  opacity: 0.85;
+}
+
+.no-workspace-btn {
+  flex: none;
+  border: none;
+  border-radius: var(--md-radius-full);
+  padding: 4px 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background var(--md-dur-short) var(--md-ease-standard);
+}
+
+.no-workspace-btn:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.no-workspace-btn:focus-visible {
+  outline: 2px solid var(--md-primary-text);
+  outline-offset: 1px;
+}
 /* M3 空状态有一个大号「占位图标」；用字符装饰（CSP 禁止外部图标字体），
    不新增任何资源文件，也不污染可访问性树（content 不会被读屏朗读）。 */
 .empty::before {
@@ -3271,6 +3416,20 @@ mark {
   line-height: 40px;
   margin-bottom: 8px;
   color: color-mix(in srgb, var(--md-primary-text) 70%, transparent);
+}
+
+/* 「有 N 条更早的消息被丢弃」的告知条。
+   它不是错误（会话太大），也不是普通提示（用户会想“为什么我看不到开头”），
+   所以用 surface-container-high + 次要文字色，安静但确实在。 */
+.truncated-note {
+  margin: 8px 0 12px;
+  padding: 6px 12px;
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 16px;
+  text-align: center;
 }
 
 /* ---- 时间线轨道：改用 outline-variant 与语义色角色 ---- */
@@ -5200,11 +5359,34 @@ mark {
   font-size: var(--md-body-medium);
   line-height: 18px;
   letter-spacing: 0.25px;
+  /* `.banner` 是 `.app`（column flex）的子项，默认 min-width: auto ——
+     它的 min-content 宽度会被内部不可断行的内容顶开，连容器一起变宽。
+     实测：380px 宽的面板里 provider 名 `qwen-token-plan-individual-cn`
+     是个没有空格的单词，min-content 就是它本身的宽度，banner 被撑到 467px，
+     Recheck 按钮直接被裁到可视区外。 */
+  min-width: 0;
 }
 .banner-error {
   background: var(--md-error-container);
   border-color: color-mix(in srgb, var(--md-error) 35%, transparent);
   color: var(--md-on-error-container);
+}
+/* 认证问题用 tertiary（紫）而不是 error（红）：
+   “还没登录”是一种**待完成的状态**，不是故障 —— 进程好着呢，只是缺一把钥匙。
+   用红色会让人以为插件坏了，从而去查日志/重装。 */
+.banner-warn {
+  background: var(--md-tertiary-container);
+  border-color: color-mix(in srgb, var(--md-tertiary) 35%, transparent);
+  color: var(--md-on-tertiary-container);
+}
+/* 文案区要能收缩：认证 banner 的文字比原来的“Connecting…”长很多，
+   flex 子项默认 min-width: auto 会把两个按钮挤到容器外。
+   `overflow-wrap: anywhere` 针对 provider id 这类**无空格长词** ——
+   只写 min-width: 0 时它们仍然不会断行，会继续把 min-content 撑大。 */
+.banner-text {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 .banner button {
   min-height: 32px;
@@ -5221,7 +5403,6 @@ mark {
   /* M3 按钮文字不折行（窄窗下“Compact now”挤成两行会抬高整条 banner） */
   white-space: nowrap;
 }
-
 /* ---- Bottom bar（footer）：label-medium + 分割线 + primary 进度条 ---- */
 
 .footer {
@@ -5618,4 +5799,36 @@ mark {
   }
 }
 
+/* ---- 开关型图标按钮的「已激活」态（目前只有「只看对话」用）----
+   两处都要注意：
 
+   1. **特异性必须写成 `.icon-btn.icon-btn-active`**。
+      样式表里 `.icon-btn` 出现了两次（基础层 + skin 层），skin 层在后面且写了
+      `background: transparent` —— 单类选择器会被它按顺序覆盖，
+      于是“按下了但界面没变化”（截图验证过）。
+
+   2. **光换图标颜色不够**：深色主题下 `--md-on-surface-variant` 和
+      `--md-on-surface` 差别很小，必须同时给底色，才看得出这是按下的状态。
+     底色用 primary-container（与 header 其他元素同一个色系），不引入新色相。 */
+.icon-btn.icon-btn-active {
+  background: var(--md-primary-container);
+  color: var(--md-on-primary-container);
+}
+.icon-btn.icon-btn-active:hover {
+  background: color-mix(in srgb, var(--md-primary-container) 80%, var(--md-primary) 20%);
+  color: var(--md-on-primary-container);
+}
+
+/* 会话文件里有坏行时的告知。
+   用 surface-container-high + label-medium：它是「信息」不是「错误」——
+   树仍然能正常用，只是少了几条被截断的记录。
+   刻意不做成可点击/可关闭：用户看到一次就够，关掉反倒是多余的交互成本。 */
+.tree-skipped {
+  margin: 8px 12px 10px;
+  padding: 6px 10px;
+  border-radius: var(--md-radius-sm);
+  background: var(--md-surface-container-high);
+  color: var(--md-on-surface-variant);
+  font-size: var(--md-label-medium);
+  line-height: 16px;
+}

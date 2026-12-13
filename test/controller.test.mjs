@@ -10,50 +10,17 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const mockPi = path.join(here, "mock-pi.mjs");
 
 /**
- * 造一个假的 pi 安装目录，供 Controller 真的去 spawn 一个子进程。
- *
- * 【为什么要按平台分支 —— 这是 CI 在 macOS/Linux 上失败、本地却一直绿的根因】
- * `locator.toLaunch()` 对「配置的 piPath」的解释是平台相关的：
- *   - win32：若同目录存在 `pi-launcher.js`，就用 `node pi-launcher.js` 启动它
- *            （这样能绕开 cmd.exe 对参数引号的重写）；
- *   - 其它平台：把配置的这个文件**直接当成可执行文件 spawn**，不解析 .cmd。
- * 因此：Windows 上摆一个 `pi.cmd` 是能跑的（宿主顺着 launcher 分支走），
- * 但在 macOS/Linux 上摆同样的 `pi.cmd`，spawn 会立即 ENOENT/EACCES，
- * Controller.start() 十几毫秒就掉进 error 状态，
- * 后面所有依赖子进程通信的用例就全变成 `waitFor timeout`。
- *
- * 修法：Unix 上改放一个带 shebang、有可执行位的 `pi` 脚本。
- * 两条路径注入给 mock 的语义完全一致（场景名插到 argv[2]），
- * 所以下面的断言不需要按平台分叉。
- *
- * @param scenario 传给 mock-pi 的场景名（normal / permission / ...）
- * @param cfg      覆盖默认控制器配置（只覆盖传入的键）
- * @returns `{ deps, posted, uiRequests, dir }`；dir 是临时目录，测试里可用于断言
+ * Stage a fake Windows managed install: pi.cmd + pi-launcher.js.
+ * The launcher injects the scenario argv and loads the mock over ESM import.
  */
 function harness(scenario = "normal", cfg = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ctrl-"));
-
-  // 启动引导的公共部分：把场景名插到参数第 2 位，再动态 import mock。
-  // 用**动态** import 而不是 require —— mock-pi.mjs 是 ESM，
-  // 而这段引导代码在 Windows 分支里是无 type 标记的 .js（按 CJS 执行），
-  // 动态 import() 在 CJS 里同样合法。
-  const boot = `process.argv.splice(2, 0, ${JSON.stringify(scenario)});\nimport(${JSON.stringify(pathToFileURL(mockPi).href)});\n`;
-
-  let piPath;
-  if (process.platform === "win32") {
-    // 还原 Windows 托管安装的真实布局：pi.cmd + 同级的 pi-launcher.js。
-    // 宿主会命中 toLaunch() 的 launcher 分支，用 `node pi-launcher.js` 启动。
-    fs.writeFileSync(path.join(dir, "pi-launcher.js"), boot);
-    piPath = path.join(dir, "pi.cmd");
-    fs.writeFileSync(piPath, "@node \"%~dp0pi-launcher.js\" %*\n");
-  } else {
-    // POSIX：宿主会直接 exec 这个文件，所以它必须能独立运行 ——
-    // 加 shebang（由 /usr/bin/env 在 PATH 里找 node）、内容复用同一份 boot、
-    // 再补可执行位（少了 chmodSync 会报 EACCES）。
-    piPath = path.join(dir, "pi");
-    fs.writeFileSync(piPath, `#!/usr/bin/env node\n${boot}`);
-    fs.chmodSync(piPath, 0o755);
-  }
+  const launcher = path.join(dir, "pi-launcher.js");
+  fs.writeFileSync(
+    launcher,
+    `process.argv.splice(2, 0, ${JSON.stringify(scenario)});\nimport(${JSON.stringify(pathToFileURL(mockPi).href)});\n`,
+  );
+  fs.writeFileSync(path.join(dir, "pi.cmd"), "@node \"%~dp0pi-launcher.js\" %*\n");
 
   const posted = [];
   const uiRequests = [];
@@ -90,9 +57,7 @@ function harness(scenario = "normal", cfg = {}) {
       }
     },
     getConfig: () => ({
-      // 按平台生成的可执行入口（win32 是 pi.cmd，其它平台是可执行的 pi），
-      // 具体原因见 harness() 顶部的注释。
-      piPath,
+      piPath: path.join(dir, "pi.cmd"),
       continueSession: false,
       autoAttachContext: true,
       autoCompaction: true,
@@ -666,42 +631,130 @@ test("resolvePathKey: collapses dot segments", async () => {
 
 // --------------------------------------------------- 会话树：回退语义 ----
 
-test("turnEndOf: rewinding to a prompt lands on the end of its turn", async () => {
-  // 用户反馈：「rewind 点 4，我希望的是看到 4 和他的回复」。
+test("controller: rewind pins the leaf so the tree marks the rewound turn as current", async (t) => {
+  // 用户实测 bug：「go here 到第一轮，再打开 session tree，显示我在最新一轮，
+  // 有时候还不把第一轮显示到最新」。
   //
-  // 树里只显示 user message，但 `navigateTree(4)` 会把会话停在 4 本身，
-  // 它的回复（4 的后代）看不见。这里沿子链往下走，遇到**下一条提问**才停。
-  const c = Object.create(Controller.prototype);
-  const tree = {
-    entry: { id: "u4", type: "message", message: { role: "user" } },
-    children: [
-      {
-        entry: { id: "a4", type: "message", message: { role: "assistant" } },
-        children: [
-          { entry: { id: "t4", type: "message", message: { role: "toolResult" } }, children: [
-            { entry: { id: "u5", type: "message", message: { role: "user" } }, children: [] },
-          ] },
-        ],
-      },
-    ],
-  };
-  // 没有回复时应回到提问自己
-  assert.equal(c.turnEndOf({ entry: { id: "u9", type: "message", message: { role: "user" } }, children: [] }, new Set()), "u9");
-  // 有回复时回到回合末尾（下一条提问 u5 之前）
-  assert.equal(c.turnEndOf(tree, new Set()), "t4");
+  // 根因不在视图层：pi 的 navigateTree(= sessionManager.branch(id)) **只移动 leaf 指针、
+  // 不写任何 entry**，而会话文件是 append-only 的 —— 文件末尾还是被放弃分支的末端。
+  // 宿主原来「只看文件最后一条」推 leaf，于是重新拉树时 current 必然停在旧分支。
+  //
+  // 这个用例走的是**真实路径**（读会话文件，而不是 get_entries RPC 兜底）。
+  const { deps, posted, dir } = harness();
+  const sessionFile = path.join(dir, "sess.jsonl");
+  const line = (id, parentId, role, text) =>
+    JSON.stringify({ id, parentId, type: "message", message: { role, content: [{ type: "text", text }] } });
+  fs.writeFileSync(
+    sessionFile,
+    [
+      line("u1", null, "user", "first question"),
+      line("a1", "u1", "assistant", "first answer"),
+      line("u2", "a1", "user", "second question"),
+      line("a2", "u2", "assistant", "second answer"),
+    ].join("\n") + "\n",
+  );
+  process.env.PI_MOCK_SESSION_FILE = sessionFile;
+  t.after(() => {
+    delete process.env.PI_MOCK_SESSION_FILE;
+  });
+
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+  assert.equal(c.sessionFile, sessionFile, "应当走「直接读会话文件」这条路，而不是 RPC 兜底");
+
+  const lastTree = () => posted.filter((m) => m.type === "sessionTree").pop();
+
+  await c.tree();
+  let tree = lastTree();
+  assert.equal(tree.leafId, "a2", "回退前：文件末尾就是当前叶子");
+  assert.equal(tree.nodes.find((n) => n.id === "u2").isLeaf, true);
+
+  // 树里点「go here」回到第一轮（提问 + 它的回答）
+  await c.rewindTo("u1", "a1");
+  tree = lastTree();
+  assert.equal(tree.leafId, "a1", "回退后 current 必须落在回退点，而不是旧分支末尾");
+  assert.equal(tree.nodes.find((n) => n.id === "u1").isLeaf, true, "第一轮成为当前叶子");
+  assert.equal(tree.nodes.find((n) => n.id === "u2").isLeaf, false, "旧分支的最后一轮不再是 current");
+  assert.equal(tree.nodes.find((n) => n.id === "u1").active, true, "回退点仍在 active 链上");
+  assert.equal(tree.nodes.find((n) => n.id === "u2").active, false, "被放弃的分支要淡化（不在 active 链上）");
+
+  // 用户必须被告知「这一步真的分叉了」——不然他看到旁支变灰只会以为树算错了
+  assert.ok(
+    posted.some((m) => m.type === "system" && /separate branch/.test(m.text ?? "")),
+    "rewind 之后要解释分叉语义",
+  );
+
+  // 再开一次树（界面上的「打开面板」会重新 requestTree）——结果必须稳定，不能又跳回最新一轮
+  await c.tree();
+  tree = lastTree();
+  assert.equal(tree.leafId, "a1", "重复拉树不应把 current 跳回旧分支");
+
+  // 从回退点继续对话 → pi append 新条目 → 钉住值自动失效，叶子回到文件末尾
+  fs.appendFileSync(
+    sessionFile,
+    [line("u3", "a1", "user", "third question"), line("a3", "u3", "assistant", "third answer")].join("\n") + "\n",
+  );
+  await c.tree();
+  tree = lastTree();
+  assert.equal(tree.leafId, "a3", "会话长过了：钉住值作废，叶子回到文件末尾");
+  assert.equal(tree.nodes.find((n) => n.id === "u3").isLeaf, true, "新分支才是 current");
+  assert.equal(tree.nodes.find((n) => n.id === "u1").isLeaf, false);
 });
 
-test("turnEndOf: at a fork it follows the active branch", async () => {
-  // 分叉处不能瞎走 —— 要跟着当前叶子所在的链
-  const c = Object.create(Controller.prototype);
-  const tree = {
-    entry: { id: "u1", type: "message", message: { role: "user" } },
-    children: [
-      { entry: { id: "old", type: "message", message: { role: "assistant" } }, children: [] },
-      { entry: { id: "new", type: "message", message: { role: "assistant" } }, children: [] },
-    ],
-  };
-  assert.equal(c.turnEndOf(tree, new Set(["new"])), "new", "应走 active 链上的那条");
-  // activeChain 里一条都没有时退回最后一个（最近尝试的那条）
-  assert.equal(c.turnEndOf(tree, new Set()), "new");
+test("controller: rewind with summarize keeps 'current' on the rewound turn (branch_summary must not steal it)", async (t) => {
+  // 「回退时顺带总结被放弃的分支」是**显式选项**（树面板勾选框）。
+  //
+  // 开启后 pi 的真实副作用：在共同祖先下面 append 一个 `branch_summary` 条目，
+  // 并把 leaf 指向那个摘要节点。如果不处理，树里所有节点的 turnEndId 都等不到它
+  // → `isLeaf` 全 false → current 徽标直接消失。
+  //
+  // 宿主靠 `leafPin`（记的是用户点的 target）把 current 钉住；同时摘要节点本身
+  // 不进树（`buildSessionTreeFromEntries` 只输出提问）。这里用 mock 复刻这个副作用。
+  const { deps, posted, dir } = harness();
+  const sessionFile = path.join(dir, "sess-summarize.jsonl");
+  const line = (id, parentId, role, text) =>
+    JSON.stringify({ id, parentId, type: "message", message: { role, content: [{ type: "text", text }] } });
+  fs.writeFileSync(
+    sessionFile,
+    [
+      line("u1", null, "user", "first question"),
+      line("a1", "u1", "assistant", "first answer"),
+      line("u2", "a1", "user", "second question"),
+      line("a2", "u2", "assistant", "second answer"),
+    ].join("\n") + "\n",
+  );
+  process.env.PI_MOCK_SESSION_FILE = sessionFile;
+  t.after(() => {
+    delete process.env.PI_MOCK_SESSION_FILE;
+  });
+
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+
+  await c.rewindTo("u1", "a1", true);
+
+  // mock 只在收到 `--summarize` 时才写摘要条目：先确认开关真的传下去了
+  const tail = fs.readFileSync(sessionFile, "utf8").trim().split("\n").pop();
+  assert.match(tail, /"type":"branch_summary"/, "开启开关后 pi 会 append branch_summary 条目");
+  assert.match(tail, /"id":"bs-summary"/);
+
+  const tree = posted.filter((m) => m.type === "sessionTree").pop();
+  assert.equal(tree.leafId, "a1", "current 仍然钉在用户点的位置，而不是摘要节点");
+  assert.equal(tree.nodes.find((n) => n.id === "u1").isLeaf, true);
+  assert.ok(
+    tree.nodes.every((n) => n.role === "user"),
+    "branch_summary 这类结构节点不能出现在树里（否则缩进会被逐层推深）",
+  );
+  assert.ok(
+    posted.some((m) => m.type === "system" && /summarized the branch you left/.test(m.text ?? "")),
+    "开启摘要后提示要说明摘要已进入当前分支的上下文",
+  );
+
+  // 关掉开关（默认）时不能出现摘要条目
+  fs.appendFileSync(sessionFile, line("u3", "a1", "user", "third question") + "\n");
+  await c.rewindTo("u1", "a1");
+  const tail2 = fs.readFileSync(sessionFile, "utf8").trim().split("\n").pop();
+  assert.ok(!/"type":"branch_summary"/.test(tail2), "默认（不开摘要）不写任何摘要条目");
 });

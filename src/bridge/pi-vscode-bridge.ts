@@ -93,43 +93,12 @@ function firstWord(command: string): string | undefined {
   return m ? m[1] : undefined;
 }
 
-/** N11: resolve symlinks so an in-workspace link to ~/.ssh is not "inside".
- *
- * 【为什么这个函数必须递归，而不能写成 `try { realpath } catch { return p }`】
- * `fs.realpathSync.native()` 返回的是磁盘上的**规范形式**（长名 + 真实大小写 + 链接展开）；
- * 而 catch 分支若原样返回入参，就会让「同一棵树上的两条路径」得到两种写法：
- *   - 已存在的目录（cwd）→ 没规范化，保持短名/小写
- *   - 不存在的目标文件 → 走 realpath 失败分支，保持原样
- * 一旦 cwd 本身不是规范形式，`insideWorkspace()` / `sensitivePath()` 里的
- * `startsWith` 和 `path.relative` 就全部失效 —— 工作区内的文件被当成外部路径，
- * 每个 write/edit/read 都无意义地弹确认框。
- *
- * 实测触发条件（CI 的 Windows runner 上 100% 命中）：
- *   os.tmpdir() → `C:\Users\RUNNER~1\AppData\Local\Temp`      （8.3 短名）
- *   base        → `C:\Users\runneradmin\AppData\Local\Temp`   （realpath 展开了长名）
- *   resolved    → `C:\Users\RUNNER~1\AppData\Local\Temp\a.txt`（文件不存在，原样保留短名）
- *   → startsWith 恒为 false，permissions 的 7 个用例集体失败（实际 3 !== 2 之类）。
- * 大小写不同、符号链接、subst 盘符等写法不一致的 cwd 同样会中招。
- *
- * 修法：目标不存在时，就**逐级向上**找最近一个真实存在的祖先做 realpath，
- * 再把那几段缺失的后缀接回去。这样存在与不存在的路径最终落在同一种规范形态上，
- * 后面的字符串比较才有意义。
- *
- * @param p 任意路径（调用方传的都是绝对路径）
- * @returns 规范化的绝对路径；连根都不存在时返回 resolve 后的字面量
- */
+/** N11: resolve symlinks so an in-workspace link to ~/.ssh is not "inside". */
 function realOrLexical(p: string): string {
-  const abs = path.resolve(p);
   try {
-    return fs.realpathSync.native(abs);
+    return fs.realpathSync.native(p);
   } catch {
-    const parent = path.dirname(abs);
-    // 已到根（C:\ 或 /）：再往上没有意义了，原样返回以免无限递归。
-    // 这里保留 abs 而不是 p，至少保证返回绝对路径形态。
-    if (parent === abs) return abs;
-    // 递归解析父级，再把当前这一段（可能是文件名，也可能是尚不存在的目录）拼回去。
-    // 递归深度 = 路径层数，正常不超过几十，且每层只会消耗一次 realpath 失败的开销。
-    return path.join(realOrLexical(parent), path.basename(abs));
+    return p;
   }
 }
 
@@ -201,25 +170,47 @@ export default function (pi: BridgeApi): void {
   // /tree uses this API). Keeps abandoned branches in the SAME session file, so
   // the session tree still shows them after an edit+resend rewind.
   pi.registerCommand("vscode-nav", {
-    description: "Navigate the session tree to an entry id (used by Radian)",
+    description: "Navigate the session tree to an entry id (used by Radian), optionally summarizing the branch you leave",
     handler: async (args, ctx) => {
-      const target = args.trim();
+      /**
+       * 参数格式（刻意保持成“一个 id + 可选 flag”，不用 JSON）：
+       *
+       *   `/vscode-nav <entryId>`                纯导航（默认，和以前完全一样）
+       *   `/vscode-nav <entryId> --summarize`    导航 + 让 pi 给“被离开的分支”生成摘要
+       *
+       * 为什么用 flag 而不是 JSON：这条命令是 pi 的斜杠命令，参数会原样出现在
+       * 输入历史 / 日志里；一个 id 加一个 flag 读起来最清楚，也不会被 shell 引号坑。
+       */
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const summarize = parts.includes("--summarize");
+      const target = parts.find((p) => !p.startsWith("--"));
       if (!target) return;
       await ctx.waitForIdle();
       /**
-       * ⚠️ 不要 `{ summarize: true }`。
+       * 关于 `summarize`：默认 **不开**，由用户在树面板里显式勾选
+       * （`summarize the branch I leave`）。
        *
-       * 踩过的坑（用户实测）：`summarize` 会让 pi 在**共同祖先**下面新建一个
-       * `branch_summary` 条目来放摘要，`label` 是 `vscode-checkpoint`。
-       * 于是每次 rewind 都在树上多出一个节点，而且会话叶子落在那个摘要条目上
-       * （不是用户点的那一条）—— 表现成两件事：
-       *   1. 「点 4，会话的最新内容却是 3 和他的回复」（因为 4 被折叠进摘要了）；
-       *   2. 树里堆满 `branch` / `vscode-checkpoint`，缩进一层层加深。
+       * 开启的副作用（pi 的行为，不是我们造的）：pi 会在**共同祖先**下面新建一个
+       * `branch_summary` 条目来放摘要，并把会话叶子指向它 —— 摘要内容从此进入新分支的
+       * 上下文（这正是开启它的目的）。
        *
-       * Radian 的 rewind 语义是「回到那一刻」，不需要摘要也不该凭空造节点。
+       * 历史踩坑：早期这里写过 `{ summarize: true, label: "vscode-checkpoint" }` 作为
+       * **默认**行为，结果每次 rewind 都凭空多一个节点、leaf 落在摘要上，树里 current 错位。
+       * 现在宿主侧靠 `leafPin` 把 current 钉在用户点的位置，摘要节点本身也不进树
+       * （`buildSessionTreeFromEntries` 只输出提问），所以这个副作用只在“上下文”层面生效。
        */
-      await ctx.navigateTree(target);
-      ctx.ui.notify(`Navigated to ${target}`, "info");
+      try {
+        await ctx.navigateTree(target, summarize ? { summarize: true } : undefined);
+      } catch (err) {
+        /**
+         * 失败不要吞：pi 的 navigateTree 在「agent 正在跑 / 正在压缩 / 没有可用模型来生成摘要」
+         * 时会 reject，并且**分支保持不变**。告知用户后继续抛出 —— 让宿主那边也知道失败，
+         * 不把 spinner 装成成功。
+         */
+        ctx.ui.notify(`Navigation failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        throw err;
+      }
+      ctx.ui.notify(summarize ? `Navigated to ${target} (left branch summarized)` : `Navigated to ${target}`, "info");
     },
   });
 
