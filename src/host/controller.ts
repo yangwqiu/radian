@@ -227,6 +227,24 @@ export class Controller {
   private userBash = new Map<string, { output: string }>();
   private bashCounter = 0;
 
+  /**
+   * 首 token 延迟的采样点（**只记录，不影响任何行为**）。
+   *
+   * 用户反馈「发消息后 pi is working 要转很久才出现思考，工具跑完也一样」。
+   * 这条链路有两段完全不同的耗时，靠肉眼分不出来：
+   *
+   *   [A] prompt 发出 → pi 的 `agent_start`
+   *       pi 内部要做 preflight：模型可用性检查、MCP 工具发现、
+   *       context 构建、token 估算。慢的时候用户连 working 都看不到。
+   *
+   *   [B] `agent_start` → 首个 `message_update`
+   *       服务商的首 token 延迟（TTFT）。上下文越大越慢，长会话里很可观。
+   *
+   * 这里只把两个数字打进输出频道，用来回答「到底是 pi 慢还是模型慢」。
+   * 采样点：`send()` 起算，`toolEnd` 也起算（工具跑完会再调一次模型）。
+   */
+  private timing?: { t0: number; t1?: number; t2?: number; stage: "prompt" | "after-tool" };
+
   private client?: RpcClient;
   private msgCounter = 0;
   private currentAssistantId?: string;
@@ -692,7 +710,9 @@ export class Controller {
     if (images.length) fields.images = images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
     if (this.running) fields.streamingBehavior = behavior ?? "steer";
     try {
+      this.timing = { t0: Date.now(), stage: "prompt" };
       await this.client.request("prompt", fields, 30000);
+      if (this.timing) this.timing.t1 = Date.now();
       // 运行中发的消息会进 pi 的队列，图片记下来（见 queuedMedia 的注释）。
       // 没图也 push 空数组，保持与队列项的下标对齐。
       if (this.running) {
@@ -1522,6 +1542,7 @@ export class Controller {
     const type = rec.type as string;
     switch (type) {
       case "agent_start":
+        if (this.timing) this.timing.t2 = Date.now();
         this.running = true;
         this.deps.diff.resetRun();
         this.deps.post({ type: "runState", running: true });
@@ -1678,6 +1699,7 @@ export class Controller {
   private onMessageUpdate(ev: AssistantStreamEvent): void {
     const msg = this.currentAssistant();
     if (!msg || !ev) return;
+    this.reportFirstToken();
     const idx = (ev as { contentIndex?: number }).contentIndex;
     switch (ev.type) {
       case "text_start":
@@ -1814,6 +1836,38 @@ export class Controller {
     }
   }
 
+  /**
+   * 首个 `message_update` 到达时结算并打印一次延迟。
+   *
+   * **只记录，不改行为**：不触发任何 UI 变化，只往输出频道写一行。
+   * 输出格式刻意做成一行，方便用户整段复制：
+   *
+   *   [timing] prompt→ack 12ms | preflight 1834ms | first token 4210ms | total 6056ms
+   *   [timing] after tool → first token 3200ms
+   *
+   * 为什么需要：用户反馈「发消息后 pi is working 要转很久，工具跑完也一样」，
+   * 但这条链路有两段完全不同的耗时 —— pi 的 preflight 和模型的首 token 延迟，
+   * 靠肉眼分不出来。有了这两三个数字才能决定该改哪一段。
+   *
+   * 每个回合只打一次：结算后清空 `timing`，后续 delta 不会重复输出。
+   */
+  private reportFirstToken(): void {
+    const t = this.timing;
+    if (!t) return;
+    this.timing = undefined;
+    const now = Date.now();
+    if (t.stage === "after-tool") {
+      this.deps.log(`[timing] after tool → first token ${now - t.t0}ms\n`);
+      return;
+    }
+    const ack = t.t1 ?? t.t0;
+    const preflight = t.t2 ?? ack;
+    this.deps.log(
+      `[timing] prompt→ack ${ack - t.t0}ms | preflight ${preflight - ack}ms | ` +
+        `first token ${now - preflight}ms | total ${now - t.t0}ms\n`,
+    );
+  }
+
   private onToolEnd(rec: Record<string, unknown>): void {
     const tool = this.tools.get(String(rec.toolCallId));
     if (!tool) return;
@@ -1825,6 +1879,10 @@ export class Controller {
     tool.exitCode = typeof result?.details?.exit_code === "number" ? result.details.exit_code : undefined;
     this.deps.diff.dropProposed(tool.toolCallId);
     this.toolBuf.delete(tool.toolCallId);
+    // 工具结束意味着 pi 要再调一次模型 —— 从这一刻起重算首 token 延迟，
+    // 这样「工具跑完之后又开始转圈」也有数据可看（用户反馈里点名了这个场景）。
+    // 多个工具并行时会被最后一次覆盖，正是我们想要的：以最后完成的那个为准。
+    this.timing = { t0: Date.now(), stage: "after-tool" };
     this.deps.post({
       type: "toolEnd",
       toolCallId: tool.toolCallId,

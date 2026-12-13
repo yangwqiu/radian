@@ -862,3 +862,33 @@ test("controller: edit+resend pins the PARENT as current, like pi does", async (
   assert.equal(tree.nodes.find((n) => n.id === "u1").isLeaf, true, "current 应落在上一条提问（pi 把 leaf 移到了它的 parent）");
   assert.equal(tree.leafId, "a1", "leaf 是上一条提问所在回合的末尾");
 });
+
+test("controller: first-token timing is logged, and changes nothing else", async (t) => {
+  /**
+   * 用户反馈「发消息后 pi is working 要转很久，工具跑完也一样」。
+   * 这条链路有两段完全不同的耗时（pi 的 preflight / 模型的首 token 延迟），
+   * 肉眼分不出来 —— 所以先加**只记录**的采样点，拿到数字再决定改哪里。
+   *
+   * 这个用例只验证：日志出现一次、格式对、并且不影响任何状态。
+   */
+  const logs = [];
+  const { deps, posted } = harness();
+  const depsWithLog = { ...deps, log: (s) => logs.push(s) };
+  const c = new Controller(depsWithLog);
+  t.after(() => c.dispose());
+  await c.start();
+
+  await c.send("hi", []);
+  await waitFor(() => posted.some((m) => m.type === "messageEnd"));
+  await new Promise((r) => setTimeout(r, 120));
+
+  const line = logs.find((l) => l.includes("[timing]"));
+  assert.ok(line, `应当打印一行 [timing]，实际日志：${logs.slice(-4).join(" | ")}`);
+  assert.match(line, /prompt→ack \d+ms/, "要包含 RPC 往返");
+  assert.match(line, /preflight \d+ms/, "要包含 pi preflight 段");
+  assert.match(line, /first token \d+ms/, "要包含模型首 token 段");
+
+  // 只记录，不改行为：状态仍然正常回落
+  await waitFor(() => posted.filter((m) => m.type === "runState").pop()?.running === false);
+  assert.ok(true, "运行状态照常结束");
+});
