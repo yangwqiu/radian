@@ -720,6 +720,23 @@ test("controller: rewind pins the leaf so the tree marks the rewound turn as cur
     "rewind 之后要解释分叉语义",
   );
 
+  /**
+   * 也必须说明「文件不跟着回退」。
+   *
+   * pi 的 `sessionManager.branch(id)` 只有一行 `this.leafId = id` ——
+   * 移动会话指针，不碰磁盘。不说清楚的话，「Rewound」会被理解成
+   * 「工作区也回去了」，然后用户对着与对话不一致的代码继续提问。
+   */
+  assert.ok(
+    posted.some((m) => m.type === "system" && /NOT rolled back/.test(m.text ?? "")),
+    "rewind 之后必须说明文件不会跟着回退",
+  );
+  // 并且要指出该去哪儿处理
+  assert.ok(
+    posted.some((m) => m.type === "system" && /changes panel/.test(m.text ?? "")),
+    "要告诉用户去哪儿撤销文件改动",
+  );
+
   // 再开一次树（界面上的「打开面板」会重新 requestTree）——结果必须稳定，不能又跳回最新一轮
   await c.tree();
   tree = lastTree();

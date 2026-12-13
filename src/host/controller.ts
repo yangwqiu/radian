@@ -962,13 +962,32 @@ export class Controller {
       this.deps.post({
         type: "system",
         kind: "info",
-        text: summarize
-          ? "Rewound to that point and summarized the branch you left — its summary is now part of this " +
-            "branch's context. Messages after it stay in the tree (🌳) as a separate branch; " +
-            "pick 'go here' on any grey node to switch back."
-          : "Rewound to that point. Messages after it stay in the tree (🌳) as a separate branch " +
-            "(greyed out, header shows how long your current branch is) — new messages continue from here; " +
-            "pick 'go here' on any grey node to switch back.",
+        /**
+         * ⚠️ 必须说明「文件不会跟着回退」。
+         *
+         * pi 的 `sessionManager.branch(id)` 只做 `this.leafId = id` —— 移动会话指针，
+         * 不删 entry、不碰磁盘。所以 rewind 之后：
+         *   对话：回到第 N 轮
+         *   工作区：仍然是更后面几轮改过的状态
+         *
+         * 用户读到「Rewound」很容易理解成「一切都回去了」，然后就对着一个
+         * 与对话不一致的工作区继续提问 —— 模型看到「旧对话 + 新代码」，
+         * 表现会很怪。一句话的成本，避免最难排查的那类困惑。
+         *
+         * 我们不自己加「回滚文件」能力：现有快照只覆盖 write/edit 工具，
+         * bash（sed / git / rm…）改的文件没有快照，做出来也是残缺的，
+         * 还不如把边界说清楚，让用户用「changes」面板自己处理。
+         */
+        text:
+          (summarize
+            ? "Rewound to that point and summarized the branch you left — its summary is now part of this " +
+              "branch's context. Messages after it stay in the tree (🌳) as a separate branch; " +
+              "pick 'go here' on any grey node to switch back."
+            : "Rewound to that point. Messages after it stay in the tree (🌳) as a separate branch " +
+              "(greyed out, header shows how long your current branch is) — new messages continue from here; " +
+              "pick 'go here' on any grey node to switch back.") +
+          " Files pi already changed are NOT rolled back — the working tree keeps those edits; " +
+          "use the changes panel (folder icon) to review or undo them.",
       });
       return text;
     } catch (err) {
