@@ -1166,11 +1166,14 @@ button {
 /**
  * working 那一行的文字部分。
  *
- * 三块内容：阶段文案（等模型 / 跑工具）+ 已用秒数 + 上下文规模。
+ * 两块内容：阶段文案（等模型 / 跑工具）+ 已用秒数。
  * 窗口窄的时候整行会挤，所以：
  *   · 文案允许收缩并省略（`min-width: 0` 是 flex 子项省略的必要条件）；
- *   · 秒数和上下文用 `flex-shrink: 0` 保住，它们是"还在动"的关键信号；
- *   · 再窄一点就整块隐藏上下文（见下面的 media query）。
+ *   · 秒数用 `flex-shrink: 0` 保住 —— 它是"还在动"的关键信号，不能被挤掉。
+ *
+ * （曾经还有第三块「上下文规模」，撤掉了：footer 已有 ctx-meter 显示同一信息，
+ *   而 working 行拿到的 contextTokens 是**上一轮结束时的快照**，等待期间不刷新，
+ *   显示出来是滞后的；它还挤占窄面板的空间。）
  */
 .working-label {
   min-width: 0;
@@ -1184,20 +1187,6 @@ button {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
   opacity: 0.8;
-}
-
-/* 上下文规模：弱化处理，它是"解释"不是"状态" */
-.working-ctx {
-  flex-shrink: 0;
-  opacity: 0.6;
-  font-variant-numeric: tabular-nums;
-}
-
-/* 面板很窄时先牺牲上下文（最不重要），保住状态文案和计时 */
-@media (max-width: 460px) {
-  .working-ctx {
-    display: none;
-  }
 }
 
 .working-dots {

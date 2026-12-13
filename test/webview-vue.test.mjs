@@ -3699,16 +3699,18 @@ test("conversation-only toggle: marked active so the state is visible", async ()
 
 // ------------------------------------------------- working 三态与计时 ----
 
-test("working: says what it is waiting for, how long, and how big the context is", async () => {
+test("working: says what it is waiting for, and for how long", async () => {
   /**
    * 用户反馈「发消息后 pi is working 要转很久才出现思考，工具跑完也一样」。
    * 实测（[timing] 日志）：pi 的 preflight 是 0ms、我们的 RPC 往返 3ms，
    * 延迟全在模型首 token（1.5~6.5 秒）。
    *
-   * 那段等待改不了，但可以说清楚 —— 这组断言锁住三件事：
+   * 那段等待改不了，但可以说清楚 —— 这组断言锁住两件事：
    *   1. 空转时是 "waiting for the model…"，不是笼统的 "pi is working…"
    *   2. 工具在跑时换成 "running <tool>…"
-   *   3. 带秒数和上下文规模
+   *
+   * （曾经还显示上下文规模，撤掉了：footer 的 ctx-meter 已有同一信息，
+   *   而这里拿到的 contextTokens 是上一轮结束时的快照，等待期间是滞后的。）
    */
   const { send, doc } = mountVue();
   await tick();
@@ -3737,20 +3739,7 @@ test("working: says what it is waiting for, how long, and how big the context is
   working = doc().querySelector(".working");
   assert.match(working?.textContent ?? "", /waiting for the model/, "工具完成后是等模型，不是继续 working");
 
-  // ④ 上下文规模（TTFT 与它成正比，给慢一个解释）
-  send({
-    type: "stats",
-    tokens: 1000,
-    cost: 0,
-    contextPercent: 30,
-    contextTokens: 32000,
-    contextWindow: 100000,
-  });
-  await tick();
-  working = doc().querySelector(".working");
-  assert.match(working?.textContent ?? "", /32k context/, "要显示上下文规模");
-
-  // ⑤ 结束运行后整个指示器消失
+  // ④ 结束运行后整个指示器消失
   send({ type: "runState", running: false });
   await tick();
   assert.equal(doc().querySelector(".working"), null);
@@ -3810,5 +3799,6 @@ test("css: the working row keeps the state text readable when the panel is narro
   assert.match(flat, /\.working-label\s*\{[^}]*min-width:\s*0/s, "文案要允许收缩省略");
   assert.match(flat, /\.working-elapsed\s*\{[^}]*flex-shrink:\s*0/s, "秒数不能被挤掉");
   assert.match(flat, /\.working-elapsed\s*\{[^}]*tabular-nums/s, "等宽数字，否则 1s→11s 会抖");
-  assert.match(flat, /@media \(max-width: 460px\)[^}]*\.working-ctx\s*\{\s*display:\s*none/s, "最窄时先牺牲上下文");
+  // 上下文规模已撤掉：那行不该再残留任何相关样式
+  assert.ok(!/\.working-ctx/.test(flat), ".working-ctx 应随上下文显示一起删除");
 });

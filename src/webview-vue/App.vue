@@ -701,19 +701,6 @@ onUnmounted(() => {
 });
 
 /**
- * 上下文规模的短标签，例如 `32k context`。
- *
- * 不加这个，用户只会觉得「这个插件很慢」；加上之后，慢就有了可解释的原因，
- * 也顺带提示「该压缩了」。
- */
-const contextLabel = computed(() => {
-  const tokens = state.value.stats?.contextTokens;
-  if (!tokens || tokens < 1000) return "";
-  const k = tokens >= 10000 ? Math.round(tokens / 1000) : Math.round(tokens / 100) / 10;
-  return `${k}k context`;
-});
-
-/**
  * working 那一行的主文案。
  *
  * 三态，分别回答「在干什么」：
@@ -1411,8 +1398,6 @@ watch(
             <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
             <span class="working-label">{{ workingLabel }}</span>
             <span v-if="phaseSeconds > 0" class="working-elapsed">{{ phaseSeconds }}s</span>
-            <!-- 上下文规模：TTFT 与它几乎成正比，给慢一个可解释的原因 -->
-            <span v-if="contextLabel" class="working-ctx">· {{ contextLabel }}</span>
           </div>
         </div>
       </div>
