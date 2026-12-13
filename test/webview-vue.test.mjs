@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -62,10 +62,56 @@ function mountVue() {
     }
   };
   const doc = () => dom.window.document;
-  return { posted, send, dom, doc };
+  /**
+   * 关掉这个 jsdom 窗口，并清掉它内部排队的定时器。
+   *
+   * 为什么需要：组件里有一个 250ms 的 `setInterval` 给「等模型 3s」这类
+   * 状态计时。jsdom 的 `pretendToBeVisual` 让它用 Node 的定时器实现，
+   * 组件没被卸载时这些定时器会**阻止测试进程退出** ——
+   * 所有用例都通过，但进程挂到超时被杀（实测 120s+）。
+   *
+   * 组件的 `onUnmounted` 里自己会 clearInterval，但 jsdom 测试从不卸载根组件，
+   * 所以由这里兜底。`dom.window.close()` 会一并清理它创建的定时器。
+   */
+  mountedWindows.push(dom.window);
+  const dispose = () => {
+    try {
+      dom.window.close();
+    } catch {
+      /* 窗口可能已经被关掉了 */
+    }
+  };
+  return { posted, send, dom, doc, dispose };
 }
 
 const tick = (ms = 70) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 所有 mount 过的 jsdom 窗口。
+ *
+ * 调 `mountVue()` 的用例有 100 多条，逐条加 `t.after(dispose)` 既啰嗦又容易漏。
+ * 这里统一登记，进程退出前一次性关掉 —— 主要是为了让组件里的计时器
+ * （`setInterval` 用于「等模型 3s」）不再阻止 Node 退出。
+ */
+const mountedWindows = [];
+
+/**
+ * 所有测试跑完后统一关掉这些窗口。
+ *
+ * ⚠️ 不能用 `process.on("beforeExit")`：定时器让事件循环一直非空，
+ * `beforeExit` 根本不会触发 —— 而清理又正是为了让定时器停下，形成死锁
+ * （实测：109 条用例全通过，进程挂到 200 秒被超时杀掉）。
+ * `node:test` 的顶层 `after` 在所有用例结束后一定执行，才是正确的时机。
+ */
+after(() => {
+  for (const w of mountedWindows.splice(0)) {
+    try {
+      w.close();
+    } catch {
+      /* 已关闭 */
+    }
+  }
+});
 
 
 /**
@@ -3649,4 +3695,120 @@ test("conversation-only toggle: marked active so the state is visible", async ()
   const after = [...doc().querySelectorAll(".icon-btn")].find((b) => /conversation only|tool calls/i.test(b.getAttribute("title") ?? ""));
   assert.equal(after.getAttribute("aria-pressed"), "true");
   assert.ok(after.classList.contains("icon-btn-active"), "开启时要有可见的激活态");
+});
+
+// ------------------------------------------------- working 三态与计时 ----
+
+test("working: says what it is waiting for, how long, and how big the context is", async () => {
+  /**
+   * 用户反馈「发消息后 pi is working 要转很久才出现思考，工具跑完也一样」。
+   * 实测（[timing] 日志）：pi 的 preflight 是 0ms、我们的 RPC 往返 3ms，
+   * 延迟全在模型首 token（1.5~6.5 秒）。
+   *
+   * 那段等待改不了，但可以说清楚 —— 这组断言锁住三件事：
+   *   1. 空转时是 "waiting for the model…"，不是笼统的 "pi is working…"
+   *   2. 工具在跑时换成 "running <tool>…"
+   *   3. 带秒数和上下文规模
+   */
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  await tick();
+
+  // ① 发送后、还没有任何内容 → 在等模型
+  send({ type: "runState", running: true });
+  await tick();
+  let working = doc().querySelector(".working");
+  assert.ok(working, "运行中要有指示器");
+  assert.match(working.textContent ?? "", /waiting for the model/, "要说明是在等模型");
+
+  // ② 有工具在跑 → 换成工具名
+  send({
+    type: "toolStart",
+    tool: { toolCallId: "t1", toolName: "bash", args: { command: "ls" }, status: "running", output: "" },
+  });
+  await tick();
+  working = doc().querySelector(".working");
+  assert.match(working?.textContent ?? "", /running bash/, "工具运行时要说清是哪个工具");
+
+  // ③ 工具结束 → 回到「等模型」
+  send({ type: "toolEnd", toolCallId: "t1", status: "done", output: "", canDiff: false });
+  await tick();
+  working = doc().querySelector(".working");
+  assert.match(working?.textContent ?? "", /waiting for the model/, "工具完成后是等模型，不是继续 working");
+
+  // ④ 上下文规模（TTFT 与它成正比，给慢一个解释）
+  send({
+    type: "stats",
+    tokens: 1000,
+    cost: 0,
+    contextPercent: 30,
+    contextTokens: 32000,
+    contextWindow: 100000,
+  });
+  await tick();
+  working = doc().querySelector(".working");
+  assert.match(working?.textContent ?? "", /32k context/, "要显示上下文规模");
+
+  // ⑤ 结束运行后整个指示器消失
+  send({ type: "runState", running: false });
+  await tick();
+  assert.equal(doc().querySelector(".working"), null);
+});
+
+test("working: the elapsed seconds actually count up", async () => {
+  // 3 秒能忍、30 秒不能 —— 但前提是用户看得见数字在动。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  await tick();
+  send({ type: "runState", running: true });
+  await tick();
+
+  assert.equal(doc().querySelector(".working-elapsed"), null, "刚开始不显示 0s");
+
+  // 组件每 250ms 跳一次，等 1.3 秒应该看到 ≥1s
+  await new Promise((r) => setTimeout(r, 1300));
+  const el = doc().querySelector(".working-elapsed");
+  assert.ok(el, "超过 1 秒后要显示计时");
+  assert.match(el.textContent ?? "", /^[1-9]\d*s$/, `应显示秒数，实际：${el.textContent}`);
+
+  send({ type: "runState", running: false });
+  await tick();
+});
+
+test("working: switching phase resets the timer (tool → model is a new wait)", async () => {
+  // 用户关心的是「这一段还要多久」，不是整个任务的总时长。
+  // 一次 90 秒但分 15 段的任务，显示「3s」比「47s」有用得多。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "toolStart",
+    tool: { toolCallId: "t1", toolName: "bash", args: {}, status: "running", output: "" },
+  });
+  send({ type: "runState", running: true });
+  await tick();
+
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.ok(doc().querySelector(".working-elapsed"), "工具阶段先跑出秒数");
+
+  // 工具结束 → 进入「等模型」阶段，计时必须归零重来
+  send({ type: "toolEnd", toolCallId: "t1", status: "done", output: "", canDiff: false });
+  await tick();
+  assert.equal(doc().querySelector(".working-elapsed"), null, `换阶段后计时要从头开始，实际：${doc().querySelector(".working-elapsed")?.textContent}`);
+
+  send({ type: "runState", running: false });
+  await tick();
+});
+
+test("css: the working row keeps the state text readable when the panel is narrow", () => {
+  // 三块内容（文案 + 秒数 + 上下文）在窄面板里必然挤，规则是：
+  // 文案可省略、秒数保住、上下文最窄时整块隐藏。
+  const css = fs.readFileSync(path.join(root, "src", "webview-vue", "styles.css"), "utf8");
+  const flat = css.replace(/\r\n/g, "\n");
+  assert.match(flat, /\.working-label\s*\{[^}]*min-width:\s*0/s, "文案要允许收缩省略");
+  assert.match(flat, /\.working-elapsed\s*\{[^}]*flex-shrink:\s*0/s, "秒数不能被挤掉");
+  assert.match(flat, /\.working-elapsed\s*\{[^}]*tabular-nums/s, "等宽数字，否则 1s→11s 会抖");
+  assert.match(flat, /@media \(max-width: 460px\)[^}]*\.working-ctx\s*\{\s*display:\s*none/s, "最窄时先牺牲上下文");
 });

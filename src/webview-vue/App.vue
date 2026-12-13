@@ -621,6 +621,112 @@ function loadEarlier(): void {
   postSafe({ type: "loadEarlier", before: first.id });
 }
 
+/**
+ * 「现在到底在等什么」+ 等了多久。
+ *
+ * 用户反馈：「发消息后 pi is working 要转很久才出现思考，工具跑完也是这样」。
+ * 实测（`[timing]` 日志）：pi 的 preflight 是 **0ms**，我们的 RPC 往返 3ms ——
+ * 全部延迟都在**模型首 token**（1.5~6.5 秒，14 次工具调用累计 50 秒）。
+ *
+ * 那段等待改不了，但可以变得可理解：
+ *   · 说清楚是在**等模型**还是在**跑工具**（两者的"卡住"含义完全不同）
+ *   · 显示这一阶段已经等了多久（3 秒能忍，30 秒不能，但至少要看得见）
+ *   · 顺带显示上下文规模 —— TTFT 与上下文大小几乎成正比，
+ *     用户看到 "32k context" 就明白为什么慢了
+ */
+
+/**
+ * 当前阶段。
+ *
+ * 完全从现有状态推导，**不需要宿主多发任何消息**：
+ *   · 有 tool 处于 running → 在跑工具
+ *   · 在 running 但没工具在跑 → 在等模型（preflight 已完成，agent_start 已到）
+ *
+ * 为什么不用 `state.running` 一个布尔值就够：工具结束到模型返回之间的那段，
+ * 用户看到的是"working 一直转" —— 分不清是工具卡住了还是模型慢。
+ */
+const workingPhase = computed<"idle" | "tool" | "model">(() => {
+  const st = state.value;
+  if (!st.running) return "idle";
+  const tools = Object.values(st.tools);
+  return tools.some((t) => t.status === "running") ? "tool" : "model";
+});
+
+/** 正在跑的工具名（多个时取最后一个开始的，界面上只需一个代表） */
+const runningToolName = computed(() => {
+  const running = Object.values(state.value.tools).filter((t) => t.status === "running");
+  return running.length ? running[running.length - 1].toolName : "";
+});
+
+/**
+ * 当前阶段已经持续了多少秒。
+ *
+ * 每**换阶段**就重新计时（工具 → 模型 → 工具…），而不是从发送算总时长 ——
+ * 用户关心的是「这一段还要多久」，一次 90 秒但分 15 段的任务，
+ * 显示「3s」比显示「47s」有用得多。
+ */
+const phaseSeconds = ref(0);
+let phaseTimer: ReturnType<typeof setInterval> | undefined;
+let phaseStartedAt = 0;
+
+watch(
+  workingPhase,
+  (phase) => {
+    if (phaseTimer) {
+      clearInterval(phaseTimer);
+      phaseTimer = undefined;
+    }
+    phaseSeconds.value = 0;
+    if (phase === "idle") return;
+    phaseStartedAt = Date.now();
+    // 250ms 一跳：秒数变化在 1/4 秒内可见，开销可以忽略
+    phaseTimer = setInterval(() => {
+      phaseSeconds.value = Math.floor((Date.now() - phaseStartedAt) / 1000);
+    }, 250);
+    /**
+     * 在 Node 里（jsdom 测试）`setInterval` 会**阻止进程退出** —— 组件如果没被
+     * 卸载，测试进程就会一直挂到最后被超时杀掉（实测 400 秒）。
+     * 浏览器返回的是数字、没有 unref，所以这里做一次存在性判断：
+     * 有这个能力就调用，没有就跳过（webview 里行为完全不变）。
+     */
+    const t = phaseTimer as unknown as { unref?: () => void };
+    if (typeof t?.unref === "function") t.unref();
+  },
+  { immediate: true },
+);
+
+// 组件卸载时别留下定时器（webview 重载时 Vue 会卸载根组件）
+onUnmounted(() => {
+  if (phaseTimer) clearInterval(phaseTimer);
+});
+
+/**
+ * 上下文规模的短标签，例如 `32k context`。
+ *
+ * 不加这个，用户只会觉得「这个插件很慢」；加上之后，慢就有了可解释的原因，
+ * 也顺带提示「该压缩了」。
+ */
+const contextLabel = computed(() => {
+  const tokens = state.value.stats?.contextTokens;
+  if (!tokens || tokens < 1000) return "";
+  const k = tokens >= 10000 ? Math.round(tokens / 1000) : Math.round(tokens / 100) / 10;
+  return `${k}k context`;
+});
+
+/**
+ * working 那一行的主文案。
+ *
+ * 三态，分别回答「在干什么」：
+ *   tool  → 跑工具（带上工具名，用户知道是 bash 还是 edit）
+ *   model → 等模型（这正是慢的地方，说清楚比转圈有用）
+ */
+const workingLabel = computed(() => {
+  const phase = workingPhase.value;
+  if (phase === "tool") return `running ${runningToolName.value || "tool"}…`;
+  if (phase === "model") return "waiting for the model…";
+  return "pi is working…";
+});
+
 /** 窗口按「回合」计，而不是按消息条数。 */
 const TURNS_WINDOW = 12;
 
@@ -1294,12 +1400,19 @@ watch(
             />
           </div>
 
-          <!-- 三个跳动的点代替原来的单个指示器：颜色各不相同，
-               既表达"正在进行"，也比一个变形的点更有节奏感。
-               `aria-hidden` —— 后面的文字已经把这个状态说清楚了。 -->
+          <!--
+            三个跳动的点：颜色各不相同，既表达"正在进行"，也比一个变形的点更有节奏感。
+            `aria-hidden` —— 后面的文字已经把这个状态说清楚了。
+
+            文字部分回答「在等什么 + 等了多久」（实测：延迟全在模型首 token，
+            pi 的 preflight 是 0ms，所以这里说清楚比空转圈有用）。
+          -->
           <div v-if="state.running" class="working">
             <span class="working-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            pi is working…
+            <span class="working-label">{{ workingLabel }}</span>
+            <span v-if="phaseSeconds > 0" class="working-elapsed">{{ phaseSeconds }}s</span>
+            <!-- 上下文规模：TTFT 与它几乎成正比，给慢一个可解释的原因 -->
+            <span v-if="contextLabel" class="working-ctx">· {{ contextLabel }}</span>
           </div>
         </div>
       </div>

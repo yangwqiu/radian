@@ -1163,6 +1163,43 @@ button {
  * 颜色取 primary / tertiary / secondary —— 主题切换时自动跟随，
  * 高对比主题下退化成同一个前景色也仍然可读。
  */
+/**
+ * working 那一行的文字部分。
+ *
+ * 三块内容：阶段文案（等模型 / 跑工具）+ 已用秒数 + 上下文规模。
+ * 窗口窄的时候整行会挤，所以：
+ *   · 文案允许收缩并省略（`min-width: 0` 是 flex 子项省略的必要条件）；
+ *   · 秒数和上下文用 `flex-shrink: 0` 保住，它们是"还在动"的关键信号；
+ *   · 再窄一点就整块隐藏上下文（见下面的 media query）。
+ */
+.working-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 秒数用等宽数字：否则 1s → 11s 时整行会横向抖一下 */
+.working-elapsed {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+/* 上下文规模：弱化处理，它是"解释"不是"状态" */
+.working-ctx {
+  flex-shrink: 0;
+  opacity: 0.6;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 面板很窄时先牺牲上下文（最不重要），保住状态文案和计时 */
+@media (max-width: 460px) {
+  .working-ctx {
+    display: none;
+  }
+}
+
 .working-dots {
   display: inline-flex;
   align-items: center;
