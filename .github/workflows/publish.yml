@@ -153,6 +153,35 @@ jobs:
           ./node_modules/.bin/vsce publish --oidc --no-dependencies -i "${VSIX}"
 
       # -----------------------------------------------------------------
+      # 7b) 发布到 Open VSX（VSCodium / code-server / Theia / Gitpod 用的市场）
+      #
+      # 为什么是两个市场：VS Code 官方发行版只认 Marketplace，而所有
+      # 基于 VS Code 源码重编译的发行版（VSCodium、Code OSS、code-server、
+      # Theia、Gitpod…）默认只认 Open VSX —— 它们不许用微软的市场。
+      # 同一份 vsix 两边都能装，所以这一步只是换个地方上传。
+      #
+      # ⚠️ Open VSX **不支持 OIDC**，只能用长期 token（OVSX_PAT）。
+      #    这和上面 Marketplace 那条"零长期密钥"的设计是两回事，
+      #    原因是 open-vsx.org 没有实现 trusted publishing。
+      #    所以这一步必须设 `if`：仓库没配 secret 就跳过，
+      #    而不是让整个 release 变红。
+      #
+      # ⚠️ `continue-on-error`：两个市场互相独立。Open VSX 临时故障
+      #    （它偶尔会 500 或排队审核）不该把已经成功的 Marketplace 发布标记成失败。
+      # -----------------------------------------------------------------
+      - name: Publish to Open VSX
+        if: ${{ env.OVSX_PAT != '' }}
+        continue-on-error: true
+        env:
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          VSIX="radian-${VERSION}.vsix"
+          # 同样用 node_modules/.bin 下的确定版本，不写 npx（原因同上面 vsce 那条注释）
+          ./node_modules/.bin/ovsx publish -i "${VSIX}" -p "${OVSX_PAT}"
+
+      # -----------------------------------------------------------------
       # 8) 留存产物。即使发布成功，artifacts 也有用：
       #    以后想回滚到某个版本、或验证"当时发出去的到底是什么字节"。
       #    if: always() 保证即使上一步失败，只要打出了 vsix 也会上传，
