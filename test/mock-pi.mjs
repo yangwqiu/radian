@@ -163,9 +163,39 @@ function handle(rec) {
         finishRun(allowed);
       }
       break;
-    case "get_fork_messages":
-      reply(rec.id, "get_fork_messages", { messages: [{ entryId: "e1", text: "first question" }] });
+    case "get_fork_messages": {
+      /**
+       * 有真实会话文件时按文件内容回答，否则退回一条固定的假数据。
+       *
+       * 为什么要读文件：`edit+resend` 的文本是从这里取的，而不同用例铺的
+       * 提问 id 各不相同。写死 `e1` 会让「编辑 u2」这类用例拿到 undefined，
+       * 看上去像功能坏了，其实是 mock 不认识那条 id。
+       */
+      const file = process.env.PI_MOCK_SESSION_FILE;
+      let messages = [{ entryId: "e1", text: "first question" }];
+      if (file && fs.existsSync(file)) {
+        const parsed = [];
+        for (const raw of fs.readFileSync(file, "utf8").split("\n")) {
+          if (!raw.trim()) continue;
+          let e;
+          try {
+            e = JSON.parse(raw);
+          } catch {
+            continue; // 半行/坏行：和宿主一样跳过
+          }
+          if (e?.type === "message" && e.message?.role === "user" && typeof e.id === "string") {
+            const text = (e.message.content ?? [])
+              .map((b) => (b?.type === "text" ? String(b.text ?? "") : ""))
+              .filter(Boolean)
+              .join(" ");
+            parsed.push({ entryId: e.id, text });
+          }
+        }
+        if (parsed.length > 0) messages = parsed;
+      }
+      reply(rec.id, "get_fork_messages", { messages });
       break;
+    }
     case "prompt":
       if (String(rec.message ?? "").startsWith("/vscode-nav")) {
         /**

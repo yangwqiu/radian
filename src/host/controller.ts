@@ -38,7 +38,7 @@ import type { DiffLike } from "./diff";
 import { proposedContent } from "./review";
 import { checkProviderAuth, cleanPromptError } from "./authCheck";
 import { buildSessionTreeFromEntries, type RawEntry } from "./sessionTree";
-import { readSessionEntries, resolveLeafId, fileTailId, type LeafPin } from "./sessionFile";
+import { readSessionEntries, resolveLeafId, fileTailId, parentIdOf, type LeafPin } from "./sessionFile";
 
 export interface ControllerConfig {
   piPath: string;
@@ -947,8 +947,24 @@ export class Controller {
        * 开摘要时这一点更关键：pi 会把 `branch_summary` 条目 append 到文件末尾，
        * 并把 leaf 指向它 —— 不钉住的话，current 会直接消失（没有任何节点的 turnEnd
        * 等于那个摘要 id）。
+       *
+       * ⚠️ 钉的必须是 pi **实际**设成的那个 leaf，而不是我们传进去的 target。
+       * pi 的 `resolveTreeNavigationTarget()` 对 **user message** 有特殊处理：
+       *
+       *     user message → { newLeafId: entry.parentId, editorText: 该消息文本 }
+       *     其他          → { newLeafId: entry.id }
+       *
+       * 也就是「编辑一条提问」= 回到它**之前**（重新发送成为同级分支），
+       * 而不是停在它自己身上停了。所以我们这边：
+       *
+       *     go here（带 endId，目标是回合末尾的 assistant/tool 条目）→ leaf = target
+       *     edit+resend（不带 endId，目标是 user message）        → leaf = 它的 parentId
+       *
+       * 不做这个区分的话，edit+resend 之后 current 会错误地标在被编辑的那条提问上，
+       * 而对话其实停在它之前 —— 用户看到的就是「它还没执行，怎么成当前节点了」。
        */
-      this.pinLeaf(target);
+      const leafToPin = endId ? target : (parentIdOf(this.sessionFile ?? "", target) ?? target);
+      this.pinLeaf(leafToPin);
       await this.reloadSession();
       await this.tree();
       /**

@@ -810,3 +810,55 @@ test("controller: rewind with summarize keeps 'current' on the rewound turn (bra
   const tail2 = fs.readFileSync(sessionFile, "utf8").trim().split("\n").pop();
   assert.ok(!/"type":"branch_summary"/.test(tail2), "默认（不开摘要）不写任何摘要条目");
 });
+
+test("controller: edit+resend pins the PARENT as current, like pi does", async (t) => {
+  /**
+   * 用户实测反馈：「点某条提问的 edit+resend，对话历史停在它之前、输入框是它的
+   * 文本，但 session tree 显示它是当前节点 —— 它不是还没执行吗？」
+   *
+   * 根因不是回退目标错了，而是**钉 leaf 钉错了**。pi 的 navigateTree 内部有：
+   *
+   *     resolveTreeNavigationTarget(entry):
+   *       user message → { newLeafId: entry.parentId, editorText: 该消息文本 }
+   *       其他          → { newLeafId: entry.id }
+   *
+   * 也就是「编辑一条提问」= 回到它**之前**（重新发送会成为同级分支）。
+   * 我们之前直接 `pinLeaf(target)`，把 user message 的 id 当成 leaf 钉住了，
+   * 于是 current 标在一条尚未执行（也不会被执行）的提问上。
+   */
+  const { deps, posted, dir } = harness();
+  const sessionFile = path.join(dir, "edit-resend.jsonl");
+  const line = (id, parentId, role, text) =>
+    JSON.stringify({ id, parentId, type: "message", message: { role, content: [{ type: "text", text }] } });
+  fs.writeFileSync(
+    sessionFile,
+    [
+      line("u1", null, "user", "first question"),
+      line("a1", "u1", "assistant", "first answer"),
+      line("u2", "a1", "user", "second question"),
+      line("a2", "u2", "assistant", "second answer"),
+    ].join("\n") + "\n",
+  );
+  process.env.PI_MOCK_SESSION_FILE = sessionFile;
+  t.after(() => {
+    delete process.env.PI_MOCK_SESSION_FILE;
+  });
+
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+  await c.start();
+
+  const lastTree = () => posted.filter((m) => m.type === "sessionTree").pop();
+
+  await c.tree();
+  assert.equal(lastTree().nodes.find((n) => n.id === "u2").isLeaf, true, "回退前 current 在第二轮");
+
+  // 编辑第二条提问
+  const text = await c.editResend("u2");
+  assert.equal(text, "second question", "输入框拿到的仍是这条提问的原文");
+
+  const tree = lastTree();
+  assert.equal(tree.nodes.find((n) => n.id === "u2").isLeaf, false, "被编辑的提问不能标成 current —— 它还没执行");
+  assert.equal(tree.nodes.find((n) => n.id === "u1").isLeaf, true, "current 应落在上一条提问（pi 把 leaf 移到了它的 parent）");
+  assert.equal(tree.leafId, "a1", "leaf 是上一条提问所在回合的末尾");
+});

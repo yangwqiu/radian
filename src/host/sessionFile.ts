@@ -183,6 +183,36 @@ export function inferLeafId(entries: RawSessionEntry[]): string | undefined {
  * 只按文件末尾推断的话，树里会把**旧分支的最后一轮**标成 current：
  * 用户点了「第一轮 go here」，再打开树却显示「你在最新一轮」（实测反馈）。
  */
+/**
+ * 查某条 entry 的 parentId。
+ *
+ * 存在的理由：pi 的 `navigateTree(targetId)` 对 **user message** 并不会把 leaf
+ * 设成它自己 —— 内部有个 `resolveTreeNavigationTarget()`：
+ *
+ *     user message   → { newLeafId: entry.parentId, editorText: 该消息文本 }
+ *     custom_message → 同上
+ *     其他            → { newLeafId: entry.id }
+ *
+ * 也就是「选中一条提问」= 回到**它之前**，这样重新发送会产生同级的新分支，
+ * 而不是成为原提问的子节点。pi 1.8.0 的 changelog 就是这么写的
+ * （"it now moves to the message's parent and puts its text in the editor"）。
+ *
+ * 我们调用后要钉住 leaf，就必须知道 pi **实际**把它设成了什么，否则
+ * 「edit+resend 一条提问」之后 current 会错误地标在那条提问自己身上
+ * （用户实测反馈：树显示它是当前节点，但对话其实停在它之前）。
+ *
+ * @param file 会话文件路径
+ * @param entryId 目标 entry
+ * @returns 它的 parentId；entry 不存在或没有 parentId 时返回 undefined
+ */
+export function parentIdOf(file: string, entryId: string): string | undefined {
+  const { entries } = readSessionEntries(file);
+  for (const e of entries) {
+    if (e.id === entryId) return e.parentId ?? undefined;
+  }
+  return undefined;
+}
+
 export interface LeafPin {
   /** pi 现在的 leaf（= navigateTree 的目标条目） */
   leafId: string;
