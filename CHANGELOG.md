@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.1
+
+Follow-up to 0.2.0: the waits and the tree made clearer, plus Open VSX on the release pipeline.
+
+### Waiting
+- The "pi is working…" row now says **what** it is waiting for — `waiting for the model…` when the
+  agent is between steps, `running bash…` when a tool is executing — and how long that particular
+  step has taken. Measured latency on a real session was 100% provider time-to-first-token
+  (1.5–6.5 s per model call; 14 tool calls added up to 50 s of pure waiting), so the point is to make
+  the wait legible rather than to hide it.
+- A `[timing]` line in the output channel records `prompt→ack | preflight | first token` for every
+  run, for anyone who wants to see where the time goes.
+
+### Session tree
+- **`edit+resend` now marks the correct turn as current.** pi moves the leaf to the *parent* when you
+  navigate to a user message (so resending produces a sibling branch), but Radian was pinning the
+  selected prompt itself — the tree showed a prompt as "current" that had not run and would not run.
+  `go here` and `edit+resend` now visibly differ: the first leaves the cursor on the prompt you
+  picked, the second on the turn before it.
+- The rewind notice says plainly that **files are not rolled back**. pi's `branch()` only moves a
+  pointer; the working tree keeps whatever later turns changed.
+
+### Release
+- Publishing now also goes to **Open VSX** (VSCodium, code-server, Theia, Gitpod), in the same
+  workflow run, guarded so a missing token or an Open VSX outage cannot break the Marketplace
+  release.
+
 ## 0.2.0
 
 Long sessions were the theme of this release: the session tree now reads the session file directly
