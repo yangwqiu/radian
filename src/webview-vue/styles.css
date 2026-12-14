@@ -5858,3 +5858,47 @@ mark {
   font-size: var(--md-label-medium);
   line-height: 16px;
 }
+
+/* ---- 长用户消息的折叠 ----
+   用户经常把整段日志 / 代码 / markdown 贴进来，一条消息就能占满视口，
+   要滚很久才看得到下面的回复（用户截图反馈）。
+
+   做法是**只裁显示、不裁文本**：
+     · `max-height` 限制可见高度；
+     · `mask-image` 让底部渐隐，暗示"下面还有"（比硬切一刀更像"被折叠"而不是"被截断"）；
+     · 正文仍是完整的 —— 复制按钮拿到的、Ctrl+F 搜到的都是全文。
+
+   行高 18px（`.user-text` 的 body-medium）+ 12 行 = 216px，
+   再加一点余量让最后一行完整显示。 */
+.user-text.clamped {
+  max-height: 222px;
+  overflow: hidden;
+  /* 底部 12% 渐隐：只让最后一两行淡出，不影响正常阅读上面的内容 */
+  mask-image: linear-gradient(to bottom, #000 88%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, #000 88%, transparent 100%);
+}
+
+/* 折叠开关：小号文字按钮，贴着气泡左下角，不抢视觉重心 */
+.user-expand {
+  display: block;
+  margin: 4px 0 0;
+  padding: 2px 8px;
+  border: none;
+  border-radius: var(--md-radius-full);
+  background: transparent;
+  color: var(--md-primary-text);
+  font: inherit;
+  font-size: var(--md-label-medium);
+  line-height: 16px;
+  cursor: pointer;
+  transition: background var(--md-dur-short) var(--md-ease-standard);
+}
+
+.user-expand:hover {
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.user-expand:focus-visible {
+  outline: 2px solid var(--md-primary-text);
+  outline-offset: 1px;
+}

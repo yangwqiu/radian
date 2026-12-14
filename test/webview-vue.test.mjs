@@ -3802,3 +3802,129 @@ test("css: the working row keeps the state text readable when the panel is narro
   // 上下文规模已撤掉：那行不该再残留任何相关样式
   assert.ok(!/\.working-ctx/.test(flat), ".working-ctx 应随上下文显示一起删除");
 });
+
+// ------------------------------------------------- 长用户消息折叠 ----
+
+/** 造一条超长的用户消息（默认 40 行） */
+const longUserMsg = (id, lines = 40) => ({
+  id,
+  role: "user",
+  blocks: [{ kind: "text", text: Array.from({ length: lines }, (_, i) => `line ${i + 1} of a very long paste`).join("\n") }],
+  timestamp: 1,
+});
+
+test("long user messages collapse by default, with a button that says how much is hidden", async () => {
+  // 用户截图反馈：贴一段长日志/代码就把视口占满，要滚很久才看得到回复。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({ type: "reset", messages: [longUserMsg("u1", 40)], total: 1 });
+  await tick();
+
+  const pre = doc().querySelector(".user-text");
+  assert.ok(pre, "用户文本要渲染");
+  assert.ok(pre.classList.contains("clamped"), "长消息默认折叠");
+
+  const btn = [...doc().querySelectorAll("button")].find((b) => /Show full message/.test(b.textContent ?? ""));
+  assert.ok(btn, "要有展开按钮");
+  // 40 行 - 12 行可见 = 28 行被折起
+  assert.match(btn.textContent ?? "", /28 more lines/, `按钮要说明藏了多少：${btn.textContent}`);
+  assert.equal(btn.getAttribute("aria-expanded"), "false");
+});
+
+test("short user messages are never collapsed and have no toggle", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [{ id: "u1", role: "user", blocks: [{ kind: "text", text: "a short question" }], timestamp: 1 }],
+    total: 1,
+  });
+  await tick();
+
+  assert.equal(doc().querySelector(".user-text")?.classList.contains("clamped"), false);
+  assert.equal(
+    [...doc().querySelectorAll("button")].some((b) => /Show full message|Collapse/.test(b.textContent ?? "")),
+    false,
+    "短消息不该有折叠按钮",
+  );
+});
+
+test("a long single-line paste also collapses (character threshold)", async () => {
+  // 有些人贴的是不带换行的超长单行（压缩过的 JSON、base64）—— 行数阈值抓不到它。
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({
+    type: "reset",
+    messages: [{ id: "u1", role: "user", blocks: [{ kind: "text", text: "x".repeat(1200) }], timestamp: 1 }],
+    total: 1,
+  });
+  await tick();
+  assert.ok(doc().querySelector(".user-text")?.classList.contains("clamped"), "单行超长也要折叠");
+});
+
+test("expanding a long user message reveals it and swaps the button label", async () => {
+  const { send, doc } = mountVue();
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  send({ type: "reset", messages: [longUserMsg("u1", 40)], total: 1 });
+  await tick();
+
+  const view = doc().defaultView;
+  const open = [...doc().querySelectorAll("button")].find((b) => /Show full message/.test(b.textContent ?? ""));
+  open.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+
+  assert.equal(doc().querySelector(".user-text")?.classList.contains("clamped"), false, "展开后不再裁剪");
+  const collapse = [...doc().querySelectorAll("button")].find((b) => b.textContent?.trim() === "Collapse");
+  assert.ok(collapse, "按钮要变成 Collapse");
+  assert.equal(collapse.getAttribute("aria-expanded"), "true");
+
+  // 再点回去
+  collapse.dispatchEvent(new view.Event("click", { bubbles: true }));
+  await tick();
+  assert.ok(doc().querySelector(".user-text")?.classList.contains("clamped"), "可以再次折叠");
+});
+
+test("searching inside a long message forces it open, so highlights are visible", async () => {
+  // 折叠状态 + 搜索命中 = 用户搜到了却看不见，等于搜不到。
+  const mountVueRef = mountVue();
+  const { send, doc } = mountVueRef;
+  await tick();
+  send({ type: "init", config: {}, state: "idle", hasWorkspace: true });
+  const msg = longUserMsg("u1", 40);
+  msg.blocks[0].text = msg.blocks[0].text + "\nNEEDLE in the haystack";
+  send({ type: "reset", messages: [msg], total: 1 });
+  await tick();
+  assert.ok(doc().querySelector(".user-text")?.classList.contains("clamped"), "默认仍是折叠的");
+
+  // 真正按 Ctrl+F 并输入查询（`highlight` 是前端的 searchOpen + searchQuery 派生的，
+  // 不是宿主消息 —— 所以这里走真实交互路径）
+  const { dom } = mountVueRef;
+  dom.window.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+  await tick();
+  const input = doc().querySelector(".search-bar .history-input");
+  assert.ok(input, "搜索框要打开");
+  input.value = "NEEDLE";
+  input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
+  await tick();
+
+  const pre = doc().querySelector(".user-text");
+  assert.equal(pre?.classList.contains("clamped"), false, "有搜索命中时必须展开");
+});
+
+test("css: the collapsed user bubble fades out instead of cutting off hard", () => {
+  // `mask-image` 是"还有内容"的视觉暗示；直接用 overflow: hidden 会像"被截断"。
+  const css = fs.readFileSync(path.join(root, "src", "webview-vue", "styles.css"), "utf8");
+  const flat = css.replace(/\r\n/g, "\n");
+  const at = flat.lastIndexOf(".user-text.clamped {");
+  assert.ok(at > 0, "缺少 .user-text.clamped 规则");
+  const rule = flat.slice(at, flat.indexOf("\n}", at));
+  assert.match(rule, /max-height:\s*\d+px/, "要用固定高度裁切");
+  assert.match(rule, /overflow:\s*hidden/, "要隐藏溢出部分");
+  assert.match(rule, /mask-image:\s*linear-gradient/, "底部要渐隐，暗示还有内容");
+  // 文本本身不能被裁：复制/搜索依赖完整内容
+  assert.ok(!/text-overflow:\s*ellipsis/.test(rule), "不要用 ellipsis —— 那会暗示内容被丢弃");
+});

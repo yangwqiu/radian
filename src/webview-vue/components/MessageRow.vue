@@ -65,6 +65,17 @@ const props = defineProps<{
    * 用户看到的就是"看着看着自己关了"。
    */
   thoughtOpen?: boolean;
+  /**
+   * 这条**用户消息**是否已展开。
+   *
+   * 为什么要折叠：用户经常把一大段日志/代码/markdown 直接贴进来，
+   * 一条消息就能占满整个视口，导致要滚很久才能看到下面的回复
+   * （用户截图反馈）。
+   *
+   * 状态放在页面级（`App.vue` 的 `expandedUser`）而不是组件内 ——
+   * 与 `thoughtOpen` / `toolOpenIds` 同一套理由：任何一次组件重建都会丢掉局部状态。
+   */
+  userExpanded?: boolean;
   /** 已展开的工具卡 id 集合（页面级状态，透传给每张卡） */
   toolOpenIds?: Set<string>;
 }>();
@@ -76,6 +87,8 @@ const emit = defineEmits<{
   (e: "toggle-tool", toolCallId: string): void;
   /** 运行结束，请父级收起该卡 */
   (e: "close-tool", toolCallId: string): void;
+  /** 切换用户消息的展开/折叠（状态由父级持有） */
+  (e: "toggle-user-expand"): void;
 }>();
 
 /** 点击图片 chip 时打开的大图预览（null = 不显示） */
@@ -112,6 +125,36 @@ const userSegments = computed(() => highlightSegments(userText.value, props.high
 
 /** 用户消息携带的图片附件 */
 const userImages = computed(() => props.message.blocks.filter((b) => b.kind === "image"));
+
+/**
+ * 用户消息折叠前显示的行数。
+ *
+ * 12 行大约是一个 1080p 面板里 1/3 屏高 —— 足够看清提问大意，
+ * 又不至于把下面的回复挤出视野。
+ */
+const USER_COLLAPSE_LINES = 12;
+
+/** 超过这个字符数也折叠：有些人贴的是不带换行的超长单行（压缩过的 JSON、base64） */
+const USER_COLLAPSE_CHARS = 800;
+
+/** 用户输入的原始行数（`<pre>` 保留换行，所以行数就是视觉行数的下界） */
+const userLineCount = computed(() => userText.value.split("\n").length);
+
+/** 这条用户消息是否长得该折叠 */
+const userIsLong = computed(
+  () => userLineCount.value > USER_COLLAPSE_LINES || userText.value.length > USER_COLLAPSE_CHARS,
+);
+
+/**
+ * 当前是否处于折叠状态。
+ *
+ * **搜索命中时强制展开** —— 否则用户 Ctrl+F 搜到了内容，却因为它被折起来
+ * 而看不见高亮，等于搜不到。
+ */
+const userCollapsed = computed(() => userIsLong.value && !props.userExpanded && !props.highlight);
+
+/** 折起来的部分有多少行（按钮文案用） */
+const userHiddenLines = computed(() => Math.max(0, userLineCount.value - USER_COLLAPSE_LINES));
 
 /** 助手消息里的思考文本 */
 const thinkingText = computed(() =>
@@ -324,7 +367,25 @@ function padOf(i: number): number {
         </span>
       </div>
       <!-- 注意：<pre> 内容必须写在一行，模板缩进会被原样保留（历史的“首行缩进”bug） -->
-      <pre v-if="userText" class="user-text"><template v-for="(seg, i) in userSegments" :key="i"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></pre>
+      <pre
+        v-if="userText"
+        class="user-text"
+        :class="{ clamped: userCollapsed }"
+      ><template v-for="(seg, i) in userSegments" :key="i"><mark v-if="seg.hit">{{ seg.text }}</mark><template v-else>{{ seg.text }}</template></template></pre>
+      <!--
+        长消息的折叠开关。
+        为什么放在 <pre> 外面而不是里面：<pre> 保留空白，任何缩进都会变成内容。
+        折叠只影响显示（max-height + 遮罩），文本本身完整 —— 复制按钮拿到的仍是全文。
+      -->
+      <button
+        v-if="userIsLong"
+        class="user-expand"
+        type="button"
+        :aria-expanded="!userCollapsed"
+        @click="emit('toggle-user-expand')"
+      >
+        {{ userCollapsed ? `Show full message (${userHiddenLines} more lines)` : "Collapse" }}
+      </button>
       <div class="msg-actions user-actions">
         <button class="msg-action-btn" title="Edit & resend (fork)" @click="vscode.postMessage({ type: 'editMessage', id: message.id })">
           <Icon name="edit" :size="12" />

@@ -231,6 +231,27 @@ watch(
 const expandedThoughts = ref<Set<string>>(new Set());
 
 /**
+ * 已展开的长用户消息（按 messageId）。
+ *
+ * 和 `expandedThoughts` / `expandedTools` 同样的理由放在页面级：
+ * 组件内的局部状态会在任何一次重建里丢失，而长消息一旦自动折回去，
+ * 用户就得反复点开。
+ */
+const expandedUser = ref<Set<string>>(new Set());
+
+/**
+ * 切换某条用户消息的展开状态。
+ *
+ * @param id 消息 id
+ */
+function toggleUserExpand(id: string): void {
+  const next = new Set(expandedUser.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedUser.value = next;
+}
+
+/**
  * 已展开的工具卡（按 toolCallId 索引）。
  *
  * 与 `expandedThoughts` 同一套理由：组件内的局部状态会在任何一次重建中丢失
@@ -1381,9 +1402,11 @@ watch(
               :thought-open="expandedThoughts.has(m.id)"
               :tool-open-ids="expandedTools"
               :on-expand="stopFollowForExpand"
+              :user-expanded="expandedUser.has(m.id)"
               @toggle-thought="toggleThoughtOf(m.id)"
               @toggle-tool="toggleToolOf"
               @close-tool="closeToolOf"
+              @toggle-user-expand="toggleUserExpand(m.id)"
             />
           </div>
 
