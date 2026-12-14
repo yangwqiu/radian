@@ -939,6 +939,16 @@ test("controller: restart reloads the SAME session, not a fresh one", async (t) 
   await c.restart();
 
   const argv = readArgv();
+  /**
+   * 先确认这份 argv 是**会话进程**写的。
+   *
+   * `checkAuth()` 在每次 start 之后都会 spawn `pi auth check …`，那个子进程
+   * 也继承了 PI_MOCK_ARGV_FILE —— 早期版本因此把会话进程写的内容覆写掉，
+   * 断言读到的是 `auth check --provider …`，在 macOS 上稳定翻车
+   * （Windows/ubuntu 只是时序凑巧躲过）。mock 现在靠 `--mode` 只记录会话进程，
+   * 这里加断言防止以后又退回去。
+   */
+  assert.ok(argv.includes("--mode"), `这份 argv 必须来自会话进程，实际：${argv.join(" ")}`);
   assert.ok(argv.includes("--session"), `重启必须显式加载会话文件，实际参数：${argv.join(" ")}`);
   assert.equal(argv[argv.indexOf("--session") + 1], sessionFile, "加载的就该是刚在用的那个会话");
   assert.ok(!argv.includes("--continue"), "有 --session 时不要再用 --continue");

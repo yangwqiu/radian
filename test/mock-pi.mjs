@@ -45,9 +45,13 @@ const STATE = {
  * 它读 `this.sessionFile` 和 `deps.getConfig()`。只有看子进程真正收到什么 argv，
  * 才能确认「点 Restart 之后 pi 加载的是原来那个会话」。
  *
- * 仅当测试设置了 PI_MOCK_ARGV_FILE 时才写，不影响其它用例。
+ * ⚠️ 只记录**会话进程**（带 `--mode`）。
+ * `checkAuth()` 会在启动后 spawn `pi auth check --provider X --json`，
+ * 那个子进程同样继承 PI_MOCK_ARGV_FILE —— 不排除的话它会把会话进程写的
+ * 内容覆写掉，测试读到的就是 `auth check` 的参数
+ * （实测在 macOS 上稳定复现：Windows/ubuntu 因为时序凑巧先读到才"通过"）。
  */
-if (process.env.PI_MOCK_ARGV_FILE) {
+if (process.env.PI_MOCK_ARGV_FILE && process.argv.includes("--mode")) {
   try {
     fs.writeFileSync(process.env.PI_MOCK_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
   } catch {
