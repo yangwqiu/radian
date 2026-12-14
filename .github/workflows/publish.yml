@@ -66,16 +66,6 @@ jobs:
   publish:
     name: Publish to Marketplace
     runs-on: ubuntu-latest
-    env:
-      # Open VSX 的长期 token。
-      #
-      # ⚠️ 必须声明在 **job 级**，不能只写在 step 自己的 `env:` 里：
-      #  GitHub Actions 求值 step 的 `if:` 时，该 step 的 `env:` 还没生效，
-      #  所以 `if: env.OVSX_PAT != ''` 恒为假 —— 结果就是发布步骤被静默跳过
-      #  （实测：0.2.1 那次 `Publish to Open VSX` 显示为 skipped）。
-      #  而 `secrets` 又不能直接写在 `if:` 里（GitHub 明确不支持），
-      #  于是 job 级 env 是唯一可行的位置。
-      OVSX_PAT: ${{ secrets.OVSX_PAT }}
     steps:
       # 1) 取代码。fetch-depth: 0 —— 需要完整的 git 历史，
       #    因为后面要用 `git describe` 做 tag 与 version 的一致性校验。
@@ -163,32 +153,28 @@ jobs:
           ./node_modules/.bin/vsce publish --oidc --no-dependencies -i "${VSIX}"
 
       # -----------------------------------------------------------------
-      # 7b) 发布到 Open VSX（VSCodium / code-server / Theia / Gitpod 用的市场）
+      # 8) 发布到 Open VSX（**免密 OIDC**）
       #
-      # 为什么是两个市场：VS Code 官方发行版只认 Marketplace，而所有
-      # 基于 VS Code 源码重编译的发行版（VSCodium、Code OSS、code-server、
-      # Theia、Gitpod…）默认只认 Open VSX —— 它们不许用微软的市场。
-      # 同一份 vsix 两边都能装，所以这一步只是换个地方上传。
+      # 为什么两个市场都要发：VS Code 官方发行版只认 Marketplace，而基于
+      # VS Code 源码重编译的发行版（VSCodium、Code OSS、code-server、Theia、
+      # Gitpod…）默认只认 Open VSX。同一份 vsix 两边都能装。
       #
-      # ⚠️ Open VSX **不支持 OIDC**，只能用长期 token（OVSX_PAT）。
-      #    这和上面 Marketplace 那条"零长期密钥"的设计是两回事，
-      #    原因是 open-vsx.org 没有实现 trusted publishing。
-      #    所以这一步必须设 `if`：仓库没配 secret 就跳过，
-      #    而不是让整个 release 变红。
-      #    token 声明在 job 级 env（见 jobs.publish.env），原因也写在那儿。
+      # 认证方式：`--trusted-publishing` 会拿 GitHub Actions 的 OIDC ID token
+      # 去换一个短期发布令牌 —— 和 Marketplace 那条一样是零长期密钥。
+      # （ovsx 在「CI 提供 ID token 且没给 access token」时也会自动启用，
+      #  这里显式写出来，是为了让读者一眼看出用的是哪种认证。）
       #
-      # ⚠️ `continue-on-error`：两个市场互相独立。Open VSX 临时故障
-      #    （它偶尔会 500 或排队审核）不该把已经成功的 Marketplace 发布标记成失败。
+      # ⚠️ 前提：需在 open-vsx.org 的 namespace 设置里把「trusted publisher」
+      #    绑定到本仓库的 workflow，否则换令牌会被拒。
+      # ⚠️ 环境里**不能**有 OVSX_PAT，否则 ovsx 会优先用它并跳过 OIDC。
       # -----------------------------------------------------------------
       - name: Publish to Open VSX
-        if: ${{ env.OVSX_PAT != '' }}
-        continue-on-error: true
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
           VSIX="radian-${VERSION}.vsix"
-          # 同样用 node_modules/.bin 下的确定版本，不写 npx（原因同上面 vsce 那条注释）
-          ./node_modules/.bin/ovsx publish -i "${VSIX}" -p "${OVSX_PAT}"
+          echo "发布到 Open VSX: ${VSIX}"
+          ./node_modules/.bin/ovsx publish --trusted-publishing -i "${VSIX}"
 
       # -----------------------------------------------------------------
       # 8) 留存产物。即使发布成功，artifacts 也有用：
