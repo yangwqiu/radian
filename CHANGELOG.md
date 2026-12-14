@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.2.2
+
+### Chat
+- **Long prompts collapse.** A user message longer than 12 lines or 800 characters is clipped to a
+  readable height with a fade at the bottom and a `Show full message (N more lines)` toggle. Pasting a
+  log or a code block no longer fills the viewport. Only the display is clipped — copy and `Ctrl+F`
+  still see the whole text, and an active search opens the message so highlights are visible.
+
+### Fixes
+- **Restart keeps the current session.** `Restart pi process` (and the automatic restart after a
+  crash) used to start a blank conversation when the tab had been created fresh, because the launch
+  arguments were built from the values captured when the tab was created — for a new tab that is "no
+  session". It now reloads the session file the controller already knows about.
+
+### Release
+- Open VSX publishing actually runs now. The previous guard read `env.OVSX_PAT` from the step's own
+  `env:`, which GitHub Actions has not applied yet when it evaluates `if:` — so the step was silently
+  skipped. The variable moved to job level.
+
 ## 0.2.1
 
 Follow-up to 0.2.0: the waits and the tree made clearer, plus Open VSX on the release pipeline.
