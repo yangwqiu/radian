@@ -150,7 +150,10 @@ jobs:
           VERSION="$(node -p "require('./package.json').version")"
           VSIX="radian-${VERSION}.vsix"
           echo "发布 ${VSIX}"
-          ./node_modules/.bin/vsce publish --oidc --no-dependencies -i "${VSIX}"
+          # --skip-duplicate：重跑流水线时若该版本已在市场里，幂等退出而不是报错。
+          # 版本与 tag 的一致性由前面的「Verify tag matches package.json version」把关，
+          # 所以这里静默跳过重复版本是安全的 —— 它让发布可以安全地重放。
+          ./node_modules/.bin/vsce publish --oidc --no-dependencies --skip-duplicate -i "${VSIX}"
 
       # -----------------------------------------------------------------
       # 8) 发布到 Open VSX（**免密 OIDC**）
@@ -174,7 +177,8 @@ jobs:
           VERSION="$(node -p "require('./package.json').version")"
           VSIX="radian-${VERSION}.vsix"
           echo "发布到 Open VSX: ${VSIX}"
-          ./node_modules/.bin/ovsx publish --trusted-publishing -i "${VSIX}"
+          # --skip-duplicate：同上，重跑时若该版本已存在则静默退出。
+          ./node_modules/.bin/ovsx publish --trusted-publishing --skip-duplicate -i "${VSIX}"
 
       # -----------------------------------------------------------------
       # 8) 留存产物。即使发布成功，artifacts 也有用：
