@@ -9,6 +9,7 @@
  * - deltas are buffered and flushed at ~30ms; message_end is authoritative.
  * - completion = agent_settled (agent_end may be followed by retry/compaction/queue).
  */
+import fs from "node:fs";
 import path from "node:path";
 import { RpcClient, ExitInfo } from "../rpc/client";
 import { locatePi, probeVersion } from "../rpc/locator";
@@ -326,7 +327,26 @@ export class Controller {
         }
       }
 
-      const args = buildLaunchArgs(config, this.deps.bridgePath);
+      /**
+       * 重启时要恢复**当前正在看的会话**，而不是按创建 tab 时的参数重新决定。
+       *
+       * `config.sessionPath` 来自 `extension.ts` 的 `getConfig()`，它是 createTab
+       * 时的闭包值：新建 tab 时就是 `undefined`。于是「新建会话 → 聊几轮 →
+       * 点 Restart」会起一个空白会话 —— 用户报的就是这个（他以为是「只看对话」
+       * 引起的，其实是两条独立路径）。
+       *
+       * 同理，崩溃后的自动重启也该回到同一个会话，否则用户会突然发现上下文没了。
+       *
+       * 用 `this.sessionFile`（pi 通过 get_state 报的、或我们上次记下的）优先；
+       * 文件不存在时（被删/被移走）退回 `config.sessionPath`，再不行就让 pi
+       * 按 `continueSession` 自己决定。
+       */
+      const resumePath =
+        this.sessionFile && fs.existsSync(this.sessionFile) ? this.sessionFile : config.sessionPath;
+      const launchConfig = resumePath
+        ? { ...config, sessionPath: resumePath, continueSession: false }
+        : config;
+      const args = buildLaunchArgs(launchConfig, this.deps.bridgePath);
       this.deps.log(`pi args: ${args.join(" ")}\n`);
 
       const client = new RpcClient(launch, this.deps.cwd, args, this.deps.env);

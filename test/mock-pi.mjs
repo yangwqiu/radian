@@ -38,6 +38,23 @@ const STATE = {
   messageCount: 0,
 };
 
+/**
+ * 把收到的启动参数写到文件里，供测试断言「重启时到底带了哪些 --session / --continue」。
+ *
+ * 为什么需要：`start()` 决定启动参数的逻辑（重启要恢复当前会话）不是纯函数，
+ * 它读 `this.sessionFile` 和 `deps.getConfig()`。只有看子进程真正收到什么 argv，
+ * 才能确认「点 Restart 之后 pi 加载的是原来那个会话」。
+ *
+ * 仅当测试设置了 PI_MOCK_ARGV_FILE 时才写，不影响其它用例。
+ */
+if (process.env.PI_MOCK_ARGV_FILE) {
+  try {
+    fs.writeFileSync(process.env.PI_MOCK_ARGV_FILE, JSON.stringify(process.argv.slice(2)));
+  } catch {
+    /* 写不了就算了，不该让 mock 崩 */
+  }
+}
+
 let buf = "";
 process.stdin.on("data", (chunk) => {
   buf += chunk.toString("utf8");

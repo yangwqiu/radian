@@ -892,3 +892,54 @@ test("controller: first-token timing is logged, and changes nothing else", async
   await waitFor(() => posted.filter((m) => m.type === "runState").pop()?.running === false);
   assert.ok(true, "运行状态照常结束");
 });
+
+test("controller: restart reloads the SAME session, not a fresh one", async (t) => {
+  /**
+   * 用户报的 bug：「点了 show conversation only 后，再点 restart pi process，
+   * 不是刷新当前的 session 而是新的 session」。
+   *
+   * 和「只看对话」无关 —— 那只是 webview 的局部状态。真正的成因在 `start()`：
+   * 它用 `deps.getConfig().sessionPath` 拼 `--session`，而那个值是 **createTab
+   * 时的闭包参数**；新建 tab 时它是 `undefined`，于是「新建 → 聊几轮 → Restart」
+   * 起的是空白会话。
+   *
+   * 这里直接看子进程收到的 argv —— 只有它能证明 pi 到底加载了哪个会话。
+   */
+  const { deps, dir } = harness();
+  const sessionFile = path.join(dir, "live.jsonl");
+  const argvFile = path.join(dir, "argv.json");
+  const line = (id, parentId, role, text) =>
+    JSON.stringify({ id, parentId, type: "message", message: { role, content: [{ type: "text", text }] } });
+  fs.writeFileSync(sessionFile, [line("u1", null, "user", "hello"), line("a1", "u1", "assistant", "hi")].join("\n") + "\n");
+
+  process.env.PI_MOCK_SESSION_FILE = sessionFile;
+  process.env.PI_MOCK_ARGV_FILE = argvFile;
+  t.after(() => {
+    delete process.env.PI_MOCK_SESSION_FILE;
+    delete process.env.PI_MOCK_ARGV_FILE;
+  });
+
+  const c = new Controller(deps);
+  t.after(() => c.dispose());
+
+  // 模拟「新建会话」：config 里没有 sessionPath，pi 启动后自己报一个会话文件
+  await c.start();
+  assert.equal(c.sessionFile, sessionFile, "pi 通过 get_state 报了会话文件");
+
+  const readArgv = () => {
+    try {
+      return JSON.parse(fs.readFileSync(argvFile, "utf8"));
+    } catch {
+      return [];
+    }
+  };
+  assert.ok(!readArgv().includes("--session"), "首次启动是全新会话，不带 --session");
+
+  // 点 Restart
+  await c.restart();
+
+  const argv = readArgv();
+  assert.ok(argv.includes("--session"), `重启必须显式加载会话文件，实际参数：${argv.join(" ")}`);
+  assert.equal(argv[argv.indexOf("--session") + 1], sessionFile, "加载的就该是刚在用的那个会话");
+  assert.ok(!argv.includes("--continue"), "有 --session 时不要再用 --continue");
+});
