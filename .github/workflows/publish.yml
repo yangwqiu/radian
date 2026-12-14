@@ -66,6 +66,16 @@ jobs:
   publish:
     name: Publish to Marketplace
     runs-on: ubuntu-latest
+    env:
+      # Open VSX 的长期 token。
+      #
+      # ⚠️ 必须声明在 **job 级**，不能只写在 step 自己的 `env:` 里：
+      #  GitHub Actions 求值 step 的 `if:` 时，该 step 的 `env:` 还没生效，
+      #  所以 `if: env.OVSX_PAT != ''` 恒为假 —— 结果就是发布步骤被静默跳过
+      #  （实测：0.2.1 那次 `Publish to Open VSX` 显示为 skipped）。
+      #  而 `secrets` 又不能直接写在 `if:` 里（GitHub 明确不支持），
+      #  于是 job 级 env 是唯一可行的位置。
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
     steps:
       # 1) 取代码。fetch-depth: 0 —— 需要完整的 git 历史，
       #    因为后面要用 `git describe` 做 tag 与 version 的一致性校验。
@@ -165,6 +175,7 @@ jobs:
       #    原因是 open-vsx.org 没有实现 trusted publishing。
       #    所以这一步必须设 `if`：仓库没配 secret 就跳过，
       #    而不是让整个 release 变红。
+      #    token 声明在 job 级 env（见 jobs.publish.env），原因也写在那儿。
       #
       # ⚠️ `continue-on-error`：两个市场互相独立。Open VSX 临时故障
       #    （它偶尔会 500 或排队审核）不该把已经成功的 Marketplace 发布标记成失败。
@@ -172,8 +183,6 @@ jobs:
       - name: Publish to Open VSX
         if: ${{ env.OVSX_PAT != '' }}
         continue-on-error: true
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
         run: |
           set -euo pipefail
           VERSION="$(node -p "require('./package.json').version")"
